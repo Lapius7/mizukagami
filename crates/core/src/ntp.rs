@@ -70,6 +70,8 @@ pub fn run(sock: UdpSocket, peer: SocketAddr, clock: Arc<Clock>, stop: Arc<Atomi
                     if g(8) != want {
                         continue;
                     }
+                    // 次の要求に、相手が最後に付けた時刻を入れて返す
+                    req[8..16].copy_from_slice(&b[24..32]);
                     let (t2, t3) = (wall_to_ns(g(16)) as i64, wall_to_ns(g(24)) as i64);
                     let (l1, l4) = (t1 as i64, t4 as i64);
                     let rtt = ((l4 - l1) - (t3 - t2)).max(0) as u64;

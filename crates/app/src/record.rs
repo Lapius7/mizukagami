@@ -75,7 +75,8 @@ unsafe fn take(m: &IMFTransform, own: Option<u32>) -> Result<IMFSample> {
 
 /// AAC-LC の圧縮(Windows 付属)。44.1kHz ステレオの続いた音を受け取る。
 struct Aac {
-    mft: IMFTransform,
+    /// 圧縮の部品がない Windows では空。そのときは映像だけを残す。
+    mft: Option<IMFTransform>,
     asc: Vec<u8>,
     rest: Vec<f32>,
     fed: u64,
@@ -83,9 +84,19 @@ struct Aac {
 }
 
 const AAC_BITRATE: u32 = 192_000;
+/// 直前の録画で、音を残せなかった。
+pub static MUTE: AtomicBool = AtomicBool::new(false);
 
 impl Aac {
-    fn new() -> Result<Aac> {
+    fn new() -> Aac {
+        let r = Self::open();
+        MUTE.store(r.is_err(), Release);
+        r.unwrap_or_else(|e| {
+            log(format!("no sound encoder: {:08x}, recording video only", e.code().0));
+            Aac { mft: None, asc: vec![], rest: vec![], fed: 0, made: 0 }
+        })
+    }
+    fn open() -> Result<Aac> {
         unsafe {
             let m: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)?;
             let base = |sub: &GUID| -> Result<IMFMediaType> {
@@ -111,14 +122,17 @@ impl Aac {
             cur.GetBlob(&MF_MT_USER_DATA, &mut b, Some(&mut n))?;
             let asc = b.get(12..n as usize).filter(|a| a.len() >= 2).unwrap_or(&[0x12, 0x10]).to_vec();
             m.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Aac { mft: m, asc, rest: vec![], fed: 0, made: 0 })
+            Ok(Aac { mft: Some(m), asc, rest: vec![], fed: 0, made: 0 })
         }
     }
-    fn media(&self) -> Media {
-        Media::Audio { asc: self.asc.clone(), rate: RATE, channels: 2, bitrate: AAC_BITRATE }
+    /// 音の入れ物。残せないときは作らない。
+    fn media(&self) -> Option<Media> {
+        self.mft.as_ref()?;
+        Some(Media::Audio { asc: self.asc.clone(), rate: RATE, channels: 2, bitrate: AAC_BITRATE })
     }
     /// 圧縮の結果を (標本の位置, 中身) で返す。
     fn push(&mut self, pcm: &[f32], out: &mut Vec<(u64, Vec<u8>)>) -> Result<()> {
+        let Some(mft) = self.mft.clone() else { return Ok(()) };
         self.rest.extend_from_slice(pcm);
         while self.rest.len() >= 2048 {
             let b: Vec<u8> =
@@ -126,15 +140,16 @@ impl Aac {
             let t = |n: u64| (n * 10_000_000 / RATE as u64) as i64;
             let s = sample(&b, t(self.fed), t(self.fed + 1024) - t(self.fed))?;
             self.fed += 1024;
-            unsafe { self.mft.ProcessInput(0, &s, 0)? };
+            unsafe { mft.ProcessInput(0, &s, 0)? };
             self.pull(out)?;
         }
         Ok(())
     }
     fn pull(&mut self, out: &mut Vec<(u64, Vec<u8>)>) -> Result<()> {
+        let Some(mft) = &self.mft else { return Ok(()) };
         unsafe {
             loop {
-                match take(&self.mft, Some(8192)) {
+                match take(mft, Some(8192)) {
                     Ok(s) => {
                         out.push((self.made, bytes(&s)?));
                         self.made += 1024;
@@ -150,9 +165,11 @@ impl Aac {
         if n > 0 {
             self.push(&vec![0.0; 2048 - n], out)?;
         }
-        unsafe {
-            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        if let Some(m) = &self.mft {
+            unsafe {
+                m.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                m.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+            }
         }
         self.pull(out)
     }
@@ -196,6 +213,7 @@ pub enum Tape {
 
 /// 1 台分を、受け取ったまま残す。
 pub struct Raw {
+    pub base: PathBuf,
     tx: Mutex<Option<SyncSender<Tape>>>,
     thread: Mutex<Option<JoinHandle<Vec<PathBuf>>>>,
     pub started: Arc<AtomicBool>,
@@ -208,6 +226,7 @@ impl Raw {
     pub fn start(base: PathBuf, head: Vec<Tape>) -> Raw {
         let (tx, rx) = sync_channel(1024);
         let r = Raw {
+            base: base.clone(),
             tx: Mutex::new(Some(tx)),
             thread: Mutex::new(None),
             started: Arc::new(AtomicBool::new(false)),
@@ -294,10 +313,10 @@ impl RawWriter {
                         return Ok(());
                     }
                     let path = free_name(&self.base, self.files.len());
+                    let aac = Aac::new();
                     let f = io(File::create(&path))?;
+                    let mut w = io(Writer::new(BufWriter::with_capacity(1 << 20, f), std::iter::once(Media::from(&*c)).chain(aac.media()).collect()))?;
                     self.files.push(path);
-                    let aac = Aac::new()?;
-                    let mut w = io(Writer::new(BufWriter::with_capacity(1 << 20, f), vec![Media::from(&*c), aac.media()]))?;
                     w.skip_ms = (self.begin.saturating_sub(at) / 1_000_000) as u32;
                     self.open = Some(Open { w, t0: at, aac, line: Line::new(at), fed: 0 });
                     self.started.store(true, Release);
@@ -493,7 +512,7 @@ impl Sink {
         for (t, d) in video {
             let nals = split_annexb(&d);
             let find = |k: u8| nals.iter().copied().find(|n| n.first().is_some_and(|b| b & 31 == k));
-            let head = || find(7).zip(find(8)).and_then(|(s, p)| h264_from_params(s, p)).map(|c| vec![Media::from(&c), aac.media()]);
+            let head = || find(7).zip(find(8)).and_then(|(s, p)| h264_from_params(s, p)).map(|c| std::iter::once(Media::from(&c)).chain(aac.media()).collect());
             match self {
                 Sink::File { path, w: w @ None, .. } => {
                     let Some(m) = head() else { continue };
@@ -976,7 +995,7 @@ impl Job {
         let conv = ToNv12::new(gpu, &target)?;
         let (mut enc, name) = H264::new(gpu, size.0, size.1, self.fps, self.rate)?;
         log(format!("recording {}x{} with {name}", size.0, size.1));
-        let mut aac = Aac::new()?;
+        let mut aac = Aac::new();
         let step = 10_000_000 / fps as i64;
         let sound = |now: u64, t0: u64| (now.saturating_sub(t0) as u128 * RATE as u128 / 1_000_000_000) as u64;
         let mut i = 0u64;

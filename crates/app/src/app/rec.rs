@@ -98,10 +98,15 @@ impl App {
             if !s.over() && !list.iter().any(|l| l.0 == s.id) {
                 let stem = base.file_stem().unwrap_or_default().to_string_lossy();
                 let p = base.with_file_name(format!("{stem} {}.mp4", kind(&s.device.model)));
-                // 2 台が同じ機種でも、同じ名前を取り合わない
-                let p = crate::record::free_name(&p, 0);
-                let n = list.iter().filter(|l| l.0 != s.id).count();
-                let p = if n > 0 { p.with_file_name(format!("{} {}.mp4", p.file_stem().unwrap_or_default().to_string_lossy(), n + 1)) } else { p };
+                // 2 台が同じ機種でも、つなぎ直しても、同じ名前を取り合わない。相手のファイルは、まだできていないことがある
+                let mut n = 0;
+                let p = loop {
+                    let q = crate::record::free_name(&p, n);
+                    if !list.iter().any(|l| l.1.base == q) {
+                        break q;
+                    }
+                    n += 1;
+                };
                 list.push((s.id, s.record_raw(p)));
             }
         }
@@ -172,6 +177,9 @@ impl App {
         if let Some(Rec { take: Take::Mix(m), .. }) = &self.rec {
             m.paused.fetch_xor(true, Relaxed);
             self.stir();
+        } else if self.rec.is_some() {
+            let w = self.m.w;
+            self.toast(w.t("元の画質の録画は一時停止できません。止めて保存してください", "Original-quality recording can’t be paused. Stop it instead").into(), Tone::Info, None);
         }
     }
 
@@ -189,6 +197,7 @@ impl App {
             crate::thread_role(crate::Role::Work);
             let mut files = vec![];
             let mut copied = false;
+            let why = |e: windows::core::Error| log(format!("screenshot failed: {:08x}", e.code().0));
             let mut run = |r: windows::core::Result<crate::shot::Image>, p: PathBuf| -> windows::core::Result<()> {
                 let i = r?;
                 let p = crate::record::free_name(&p, 0);
@@ -205,11 +214,11 @@ impl App {
                 for (i, k) in kinds.iter().enumerate() {
                     if scene.sources[i].as_ref().is_some_and(|s| s.0.picture().is_some()) {
                         let q = p.with_file_name(format!("{} {k}.{}", p.file_stem().unwrap_or_default().to_string_lossy(), p.extension().unwrap_or_default().to_string_lossy()));
-                        ok &= run(crate::shot::take_one(&gpu, &scene, i), q).is_ok();
+                        ok &= run(crate::shot::take_one(&gpu, &scene, i), q).map_err(why).is_ok();
                     }
                 }
             } else {
-                ok = run(crate::shot::take(&gpu, &scene), p).is_ok();
+                ok = run(crate::shot::take(&gpu, &scene), p).map_err(why).is_ok();
             }
             desk.send(Note::Saved(Saved { video: false, ok: ok && !files.is_empty(), files, copied }));
         });
@@ -305,6 +314,7 @@ impl App {
         let w = self.m.w;
         let open = Some((w.t("フォルダーを開く", "Open folder").to_string(), Cmd::OpenFolder));
         let (t, tone) = match (s.video, s.ok) {
+            (true, true) if crate::record::MUTE.load(Relaxed) => (w.t("録画を保存しました。この Windows には音の圧縮機能がないため、映像だけです", "Recording saved without sound. This Windows has no audio encoder"), Tone::Info),
             (true, true) => (w.t("録画を保存しました", "Recording saved"), Tone::Good),
             (true, false) if s.files.is_empty() => (w.t("録画できませんでした。区切りになる映像が届く前に終わったか、保存先に書き込めません", "Nothing was recorded. It ended before a key frame arrived, or the folder isn’t writable"), Tone::Bad),
             (true, false) => (w.t("録画が途中で止まりました。そこまでの映像は残っています", "Recording stopped early. The part so far was kept"), Tone::Bad),
