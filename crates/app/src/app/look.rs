@@ -210,6 +210,9 @@ impl App {
         let i = v.iter().position(|p| p.id == self.set.profile).map_or(0, |i| i + 1);
         if let Some(id) = v.get(i).or(v.first()).map(|p| p.id) {
             self.pro(Pro::Use(id));
+        } else {
+            let w = self.m.w;
+            self.toast(w.t("保存したプロファイルはまだありません", "No saved profiles yet").into(), Tone::Info, Some((w.t("保存する", "Save one").into(), Cmd::Tab(Tab::Profiles))));
         }
     }
 }

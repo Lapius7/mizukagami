@@ -90,6 +90,8 @@ pub trait Host: Send + Sync + 'static {
     /// 新しい送信元。`None` を返すと断る。
     fn open_source(&self, id: SourceId, device: &DeviceInfo) -> Option<Arc<dyn Sink>>;
     fn step(&self, _: Step) {}
+    /// 端末の側から、映すのを終えた。
+    fn ended(&self, _key: &[u8; 32]) {}
     fn log(&self, line: &str);
 }
 
@@ -390,6 +392,9 @@ struct State<'a> {
     bare: Instant,
     /// 開いた音声の数。
     voices: u32,
+    /// 映像を受けた端末の鍵。
+    filmed: Option<[u8; 32]>,
+    owner: Option<[u8; 32]>,
     no: u32,
 }
 
@@ -417,6 +422,8 @@ fn serve(stream: TcpStream, peer: SocketAddr, no: u32, sh: &Shared, last: &mut &
         stalled: Default::default(),
         bare: Instant::now(),
         voices: 0,
+        filmed: None,
+        owner: None,
         no,
     };
     let mut conn = Conn::new(stream);
@@ -700,6 +707,7 @@ impl State<'_> {
         if let Some(s) = self.verify.shared() {
             aes = sha512(&[&aes, s])[..16].try_into().unwrap();
         }
+        self.owner = key;
         if let Some(k) = key.filter(|k| self.sh.just_passed(k)) {
             self.sh.host.trust(k, &dev);
         }
@@ -762,6 +770,7 @@ impl State<'_> {
         let stop = Arc::new(AtomicBool::new(false));
         match q.uint("type")? {
             110 => {
+                self.filmed = self.owner;
                 s.video = None;
                 let cipher = video_cipher(&s.key, q.uint("streamConnectionID")?);
                 let l = TcpListener::bind(SocketAddr::new(self.local, 0)).ok()?;
@@ -859,6 +868,11 @@ impl State<'_> {
             // TEARDOWN なしで閉じられた
             Closed::Lost
         };
+        if let Some(k) = self.filmed.filter(|_| why == Closed::Ended) {
+            // 番号を入れた直後のつなぎ直しは通すが、一度映して終えたあとは、覚えた端末だけを通す
+            self.sh.pins.lock().unwrap().passed.retain(|p| p.0 != k);
+            self.sh.host.ended(&k);
+        }
         s.sink.closed(why);
         self.sh.live.lock().unwrap().remove(&s.id);
     }

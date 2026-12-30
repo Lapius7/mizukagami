@@ -98,6 +98,8 @@ pub enum Ev {
 enum Note {
     Pin(Option<String>),
     Trust([u8; 32], String),
+    /// この鍵の端末が、映すのを終えた。
+    Ended([u8; 32]),
     Open(Arc<Source>),
     Step(Step),
     Saved(rec::Saved),
@@ -160,6 +162,9 @@ impl Host for Desk {
     fn trust(&self, key: [u8; 32], d: &DeviceInfo) {
         self.trusted.write().unwrap().push(key);
         self.send(Note::Trust(key, d.name.clone()));
+    }
+    fn ended(&self, key: &[u8; 32]) {
+        self.send(Note::Ended(*key));
     }
     fn open_source(&self, id: SourceId, d: &DeviceInfo) -> Option<Arc<dyn Sink>> {
         log(format!("source {id} opened: model={} os={}", d.model, d.os));
@@ -1666,6 +1671,11 @@ impl App {
                 },
                 // 毎回番号を求める設定では覚えず、切れたら通さない
                 Note::Trust(..) if self.set.pin == Pin::Always => self.pass = Some(ms()),
+                Note::Ended(k) => {
+                    if self.set.pin == Pin::Always {
+                        self.desk.trusted.write().unwrap().retain(|t| *t != k);
+                    }
+                }
                 Note::Trust(k, name) => {
                     self.set.trusted.push((k, name));
                     // 覚える端末の数には上限を設ける
