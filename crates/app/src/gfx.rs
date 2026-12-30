@@ -62,6 +62,12 @@ pub struct Gpu {
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
+/// Wine での点検。装置を 1 つだけ使い、復号と取り込みの除外は無いものとして動かす。
+pub fn one_device() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::args().any(|a| a == "--one-device"))
+}
+
 impl Gpu {
     /// `name` を含むアダプターを使う。空なら画面を出しているもの。
     pub fn new(name: &str) -> Result<Gpu> {
@@ -98,14 +104,14 @@ impl Gpu {
             D3D11CreateDevice(adapter.as_ref(), kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&levels), D3D11_SDK_VERSION, Some(&mut side), None, Some(&mut side_ctx))?;
             let (mut side, mut side_ctx) = (side.unwrap(), side_ctx.unwrap());
             // 装置の間で絵を渡せない環境(Wine)でも、画面の点検だけはできるようにする
-            if std::env::args().any(|a| a == "--one-device") {
+            if one_device() {
                 (side, side_ctx) = (dev.clone(), ctx.clone());
             }
             Ok(Gpu { dev, ctx, side, side_ctx, manager, name, draw: Mutex::new(()) })
         }
     }
     pub fn lost(&self) -> bool {
-        unsafe { self.dev.GetDeviceRemovedReason().is_err() }
+        unsafe { self.dev.GetDeviceRemovedReason().is_err() || self.side.GetDeviceRemovedReason().is_err() }
     }
     pub fn target(&self, w: u32, h: u32, format: DXGI_FORMAT) -> Result<Target> {
         self.make(w, h, format, false)

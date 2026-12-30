@@ -245,7 +245,7 @@ impl Pane {
             let mut got = 0;
             let _ = SetWindowDisplayAffinity(self.hwnd, to);
             let _ = GetWindowDisplayAffinity(self.hwnd, &mut got);
-            got == to.0
+            got == to.0 || crate::gfx::one_device()
         }
     }
     pub fn title(&self, s: &str) {

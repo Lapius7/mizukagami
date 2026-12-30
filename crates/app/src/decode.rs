@@ -23,7 +23,7 @@ pub struct Frame {
     pub y: ID3D11ShaderResourceView,
     pub c: ID3D11ShaderResourceView,
     /// 手放すまで、復号器はこのテクスチャを使い回さない。
-    _sample: IMFSample,
+    _sample: Option<IMFSample>,
     pub tex_w: u32,
     pub tex_h: u32,
     pub depth: u8,
@@ -222,7 +222,7 @@ impl Decoder {
             Ok(Frame {
                 y: view(fy)?,
                 c: view(fc)?,
-                _sample: sample,
+                _sample: Some(sample),
                 tex_w: d.Width,
                 tex_h: d.Height,
                 depth: if deep { 10 } else { 8 },
@@ -231,6 +231,33 @@ impl Decoder {
                 decoded_ns: receiver_core::clock::now_ns(),
             })
         }
+    }
+}
+
+/// 復号器のない環境(Wine)での点検用。届いたコマの代わりに、同じ大きさの縞を出す。
+pub struct Stand(ID3D11ShaderResourceView, ID3D11ShaderResourceView, u32, u32);
+
+impl Stand {
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Stand> {
+        let make = |w: u32, h: u32, f: DXGI_FORMAT, n: usize, px: &dyn Fn(u32) -> [u8; 2]| -> Result<ID3D11ShaderResourceView> {
+            let data: Vec<u8> = (0..h).flat_map(|_| (0..w).flat_map(|x| px(x * 6 / w)[..n].to_vec())).collect();
+            unsafe {
+                let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+                let i = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr() as *const _, SysMemPitch: w * n as u32, SysMemSlicePitch: 0 };
+                let (mut t, mut s) = (None, None);
+                gpu.dev.CreateTexture2D(&d, Some(&i), Some(&mut t))?;
+                let mut v = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: f, ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY, ..Default::default() };
+                v.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: 0, ArraySize: 1 };
+                gpu.dev.CreateShaderResourceView(&t.unwrap(), Some(&v), Some(&mut s))?;
+                Ok(s.unwrap())
+            }
+        };
+        let (w, h) = (w.next_multiple_of(2), h.next_multiple_of(2));
+        let bars = [[63u8, 102, 240], [173, 42, 26], [219, 16, 138], [32, 240, 118], [78, 214, 230], [188, 154, 16]];
+        Ok(Stand(make(w, h, DXGI_FORMAT_R8_UNORM, 1, &|i| [bars[i as usize][0], 0])?, make(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, 2, &|i| [bars[i as usize][1], bars[i as usize][2]])?, w, h))
+    }
+    pub fn frame(&self, info: &SeqInfo, at: Stamp) -> Frame {
+        Frame { y: self.0.clone(), c: self.1.clone(), _sample: None, tex_w: self.2, tex_h: self.3, depth: 8, info: info.clone(), at, decoded_ns: receiver_core::clock::now_ns() }
     }
 }
 

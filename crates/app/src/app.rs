@@ -666,6 +666,8 @@ pub struct App {
     photo: (String, Option<Arc<crate::gfx::Target>>),
     /// つなぎ直しが要る設定が変わった。映していなければすぐ、映していれば終わってから始め直す。
     relink: bool,
+    /// 別の窓の操作パネルを、共有から外せなかった。
+    inside_only: bool,
     /// 試験で、前に書き出した設定。
     dumped: String,
     levels_at: f64,
@@ -748,7 +750,8 @@ unsafe fn veiled(owner: HWND, inst: HINSTANCE, gpu: &Arc<Gpu>, px: (u32, u32), s
     let r = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)
         .and_then(|_| GetWindowDisplayAffinity(h, &mut got))
         .and_then(|_| if got == WDA_EXCLUDEFROMCAPTURE.0 { Ok(()) } else { Err(E_FAIL.into()) })
-        .and_then(|_| Painter::new(gpu, Kind::Layered(h), px, scale));
+        .or_else(|e| if crate::gfx::one_device() { Ok(()) } else { Err(e) })
+        .and_then(|_| Painter::new(gpu, if crate::gfx::one_device() { Kind::Image } else { Kind::Layered(h) }, px, scale));
     match r {
         Ok(p) => {
             OVER.set(h.0 as isize);
@@ -1017,6 +1020,7 @@ pub fn run(o: Opts) {
             videos: crate::side::videos(),
             photo: Default::default(),
             relink: false,
+            inside_only: false,
             dumped: String::new(),
             levels_at: 0.0,
             listen_at: 0.0,

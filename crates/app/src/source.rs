@@ -1,7 +1,7 @@
 //! 送信元 1 台分の状態。映像の待ち行列と復号スレッドを持ち、ほかの送信元とは何も共有しない。
 
 use crate::audio::Voice;
-use crate::decode::{Decoder, Frame, Stamp};
+use crate::decode::{Decoder, Frame, Stamp, Stand};
 use crate::gfx::Gpu;
 use crate::record::{sound_time, Mix, Raw, Tape};
 use crate::util::{log, Event};
@@ -248,6 +248,7 @@ impl Source {
     fn run(&self) {
         crate::thread_role(crate::Role::Media);
         let mut dec: Option<Decoder> = None;
+        let mut stand: Option<Stand> = None;
         let mut cfg: Option<Arc<VideoConfig>> = None;
         // 新しい設定は、次のフレームの前に付けて渡す
         let mut head: Option<Vec<u8>> = None;
@@ -267,6 +268,9 @@ impl Source {
                             Err(e) => {
                                 log(format!("decoder: {} {:08x}", c.codec.name(), e.code().0));
                                 self.stats.failed.fetch_add(1, Relaxed);
+                                if crate::gfx::one_device() {
+                                    stand = Stand::new(&self.gpu, c.info.width, c.info.height).ok();
+                                }
                             }
                         }
                     }
@@ -277,6 +281,18 @@ impl Source {
                     cfg = Some(c);
                 }
                 Item::Packet(p) => {
+                    if let (Some(s), Some(c)) = (&stand, &cfg) {
+                        seq += 1;
+                        let at = Stamp { seq, remote_ns: p.remote_ns, recv_ns: p.recv_ns };
+                        self.stats.decoded.fetch_add(1, Relaxed);
+                        self.done_at.store(now_ns(), Relaxed);
+                        let old = self.latest.lock().unwrap().replace(Arc::new(s.frame(&c.info, at)));
+                        self.wake.set();
+                        if old.is_none_or(|o| (o.info.width, o.info.height) != (c.info.width, c.info.height)) {
+                            (self.notify)();
+                        }
+                        continue;
+                    }
                     let Some(d) = &mut dec else { continue };
                     keyed |= p.key;
                     if !keyed {

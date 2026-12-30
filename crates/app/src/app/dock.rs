@@ -84,6 +84,8 @@ impl App {
         let hidden = !unsafe { IsWindowVisible(self.hwnd) }.as_bool();
         let want = if !self.set.deck || self.m.exposed || hidden {
             Seat::Off
+        } else if self.inside_only {
+            Seat::Inside
         } else if self.set.dock == Dock::Float {
             Seat::Float
         } else if self.m.full || self.m.maximized {
@@ -115,11 +117,11 @@ impl App {
         match Pane::open(&self.desk.gpu, Which::Deck, self.hwnd, &title, framed, r, self.o.test.is_some()) {
             Ok(mut p) => {
                 if !p.look(self.paper(), self.ui.still, true) {
-                    // 写さない約束を守れないときは、出さない
+                    // 写さない約束を守れないときは、写らないと確かめてある重ねた窓の中に出す
                     log("panel can not be kept out of shares");
-                    self.seat = Seat::Off;
-                    self.m.deck_open = false;
-                    return;
+                    self.inside_only = true;
+                    drop(p);
+                    return self.seat_deck();
                 }
                 if let Seat::Beside(l) = want {
                     BESIDE.set(Some((p.hwnd.0 as isize, l)));
@@ -130,7 +132,11 @@ impl App {
                     p.show(front);
                 }
             }
-            Err(e) => log(format!("panel: {:08x}", e.code().0)),
+            Err(e) => {
+                log(format!("panel: {:08x}", e.code().0));
+                self.inside_only = true;
+                self.seat_deck();
+            }
         }
     }
 

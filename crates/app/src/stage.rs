@@ -1,7 +1,7 @@
 //! 映像を出す窓の描画スレッド。新しいフレームか配置の変更があったときだけ描く。
 
 use crate::decode::Frame;
-use crate::gfx::{Backdrop, Compositor, Finish, Gpu, Layer, Target};
+use crate::gfx::{one_device, Backdrop, Compositor, Finish, Gpu, Layer, Target};
 use crate::source::Source;
 use crate::util::{log, Event};
 use receiver_core::clock::now_ns;
@@ -135,14 +135,18 @@ impl Chain {
                 BufferCount: 3,
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: FLAGS.0 as u32,
+                Flags: if one_device() { 0 } else { FLAGS.0 as u32 },
                 ..Default::default()
             };
             let c = f.CreateSwapChainForHwnd(&gpu.dev, hwnd, &d, None, None)?;
             let _ = f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
             let chain: IDXGISwapChain2 = c.cast()?;
-            chain.SetMaximumFrameLatency(1)?;
-            let waitable = chain.GetFrameLatencyWaitableObject();
+            let waitable = if one_device() {
+                HANDLE::default()
+            } else {
+                chain.SetMaximumFrameLatency(1)?;
+                chain.GetFrameLatencyWaitableObject()
+            };
             Ok(Chain { chain, waitable, rtv: None, size: (d.Width, d.Height) })
         }
     }
@@ -151,7 +155,7 @@ impl Chain {
             let size = (size.0.max(8), size.1.max(8));
             if size != self.size {
                 self.rtv = None;
-                self.chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, FLAGS)?;
+                self.chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, if one_device() { DXGI_SWAP_CHAIN_FLAG(0) } else { FLAGS })?;
                 self.size = size;
             }
             if self.rtv.is_none() {
