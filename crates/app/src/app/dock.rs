@@ -368,7 +368,7 @@ impl App {
                 Ask::Log => self.run(Cmd::Open(self.o.dir.clone())),
                 Ask::License => {
                     let p = self.o.dir.join("licenses.txt");
-                    let _ = std::fs::write(&p, include_str!("../../../../THIRD_PARTY_NOTICES"));
+                    let _ = std::fs::write(&p, concat!(include_str!("../../../../THIRD_PARTY_NOTICES"), "\n\n", include_str!("../../../../LICENSE")).replace('\n', "\r\n"));
                     self.run(Cmd::Open(p));
                 }
                 Ask::Autostart(on) => {

@@ -1,0 +1,62 @@
+Third-party notices
+
+This program as a whole is distributed under the GNU General Public License,
+version 3 or (at your option) any later version. See LICENSE for the full text.
+It contains the following third-party work.
+
+
+playfair
+  Files:   crates/core/playfair
+  Source:  https://github.com/FDH2/UxPlay (lib/playfair)
+  License: GNU General Public License, version 3
+  Used unmodified to unwrap the key a device sends when it starts mirroring.
+
+UxPlay fairplay tables and the fairplay_v2 routine
+  Files:   crates/core/src/fairplay.rs, crates/core/src/fairplay_tables.rs
+  Source:  https://github.com/FDH2/UxPlay
+           (lib/fairplay_playfair.c, lib/fairplay_v2/fairplay_v2.c)
+  Copyright (C) 2018 Juho Vähä-Herttua
+  Copyright (C) 2026 Omar Roth
+  License: GNU Lesser General Public License, version 2.1 or later
+  Changed: translated from C to Rust; OpenSSL calls replaced.
+  This library is free software; you can redistribute it and/or modify it under
+  the terms of the GNU Lesser General Public License as published by the Free
+  Software Foundation; either version 2.1 of the License, or (at your option)
+  any later version. It is distributed in the hope that it will be useful, but
+  WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+  FITNESS FOR A PARTICULAR PURPOSE. Here it is used under version 3 of the GNU
+  General Public License, as section 3 of the LGPL 2.1 permits.
+
+UxPlay (reference)
+  Source:  https://github.com/FDH2/UxPlay
+  License: GNU General Public License, version 3
+  The RTSP replies and the values announced on the network follow UxPlay.
+
+FFmpeg AAC tables and AAC-ELD windowing
+  Files:   crates/core/src/aac_tables.rs, crates/core/src/aac_eld.rs
+  Source:  https://ffmpeg.org (libavcodec/aactab.c, libavcodec/aac)
+  Copyright (c) 2005-2006 Oded Shimon
+  Copyright (c) 2006-2007 Maxim Gavrilov
+  and the other FFmpeg developers
+  License: GNU Lesser General Public License, version 2.1 or later
+  Changed: tables converted to Rust; the decoder was rewritten in Rust following
+  the order of FFmpeg's window overlap and coefficients. Used under version 3 of
+  the GNU General Public License, as section 3 of the LGPL 2.1 permits.
+
+java-airplay test recordings (source tree only, not part of the program)
+  Files:   crates/core/tests/data/capture_*.bin
+  Source:  https://github.com/serezhka/java-airplay
+  Copyright (c) Sergei Fedorov
+  License: MIT
+
+Rust standard library
+  Source:  https://github.com/rust-lang/rust
+  Copyright (c) The Rust Project Contributors
+  License: MIT or Apache License 2.0
+
+MinGW-w64 runtime and libgcc
+  Source:  https://www.mingw-w64.org, https://gcc.gnu.org
+  Copyright (c) 2009, 2010, 2011, 2012, 2013 by the mingw-w64 project
+  Copyright (C) Free Software Foundation, Inc.
+  License: MinGW-w64 runtime license (Zope Public License 2.1 and public domain);
+           libgcc under GPL version 3 with the GCC Runtime Library Exception 3.1
