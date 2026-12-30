@@ -35,7 +35,6 @@ pub enum Problem {
     NoNetwork,
     /// 待ち受けを始められない。
     Port,
-    Gpu,
     /// 探してもらうための知らせを出せない。
     Discovery,
 }
@@ -51,6 +50,8 @@ pub enum Hint {
     Paired,
     /// 映像の準備は済んだが、絵が届いていない。
     Slow,
+    /// 映像を復号できない。
+    Broken,
 }
 
 /// 1 秒ごとの計測。
@@ -99,8 +100,6 @@ pub struct Feed {
     pub camera: bool,
     pub volume: f32,
     pub muted: bool,
-    pub delay_ms: u32,
-    pub paused: bool,
     /// 窓の中での場所(画素)。
     pub rect: Option<Rect>,
     /// 切り抜く前の絵。
@@ -189,7 +188,6 @@ pub struct Model {
     pub outputs: Vec<(String, String)>,
     /// 最近保存したもの。
     pub saved: Vec<PathBuf>,
-    pub folder: PathBuf,
     /// 切り抜きや向きの変更を、1 つ前に戻せる。
     pub undo: bool,
     pub keys: Vec<(Action, String)>,

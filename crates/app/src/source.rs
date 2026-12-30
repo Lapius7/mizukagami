@@ -131,7 +131,8 @@ pub struct Source {
     pub stats: Stats,
     /// 映像に足す遅延(ミリ秒)。復号前に待たせるので、GPU のメモリを使わない。
     pub delay_ms: AtomicU32,
-    pub active: AtomicBool,
+    /// 復号器を作れなかった。
+    pub broken: AtomicBool,
     pub closed: Mutex<Option<Closed>>,
     pub clock: Mutex<Option<Arc<Clock>>>,
     pub voice: Arc<Voice>,
@@ -169,7 +170,7 @@ impl Source {
             config: Mutex::default(),
             stats: Stats::default(),
             delay_ms: AtomicU32::new(0),
-            active: AtomicBool::new(true),
+            broken: AtomicBool::new(false),
             closed: Mutex::default(),
             clock: Mutex::default(),
             voice: Voice::new(output),
@@ -264,10 +265,15 @@ impl Source {
                     }
                     if dec.is_none() {
                         match Decoder::new(&self.gpu, c.codec, &c.info) {
-                            Ok(d) => dec = Some(d),
+                            Ok(d) => {
+                                dec = Some(d);
+                                self.broken.store(false, Relaxed);
+                            }
                             Err(e) => {
                                 log(format!("decoder: {} {:08x}", c.codec.name(), e.code().0));
                                 self.stats.failed.fetch_add(1, Relaxed);
+                                self.broken.store(true, Relaxed);
+                                (self.notify)();
                                 if crate::gfx::one_device() {
                                     stand = Stand::new(&self.gpu, c.info.width, c.info.height).ok();
                                 }
@@ -283,7 +289,7 @@ impl Source {
                 Item::Packet(p) => {
                     if let (Some(s), Some(c)) = (&stand, &cfg) {
                         seq += 1;
-                        let at = Stamp { seq, remote_ns: p.remote_ns, recv_ns: p.recv_ns };
+                        let at = Stamp { seq, recv_ns: p.recv_ns };
                         self.stats.decoded.fetch_add(1, Relaxed);
                         self.done_at.store(now_ns(), Relaxed);
                         let old = self.latest.lock().unwrap().replace(Arc::new(s.frame(&c.info, at)));
@@ -299,7 +305,7 @@ impl Source {
                         continue;
                     }
                     seq += 1;
-                    let at = Stamp { seq, remote_ns: p.remote_ns, recv_ns: p.recv_ns };
+                    let at = Stamp { seq, recv_ns: p.recv_ns };
                     let r = match head.take() {
                         Some(mut h) => {
                             h.extend_from_slice(&p.data);
@@ -356,10 +362,6 @@ impl Source {
     pub fn stop_raw(&self) {
         *self.raw.lock().unwrap() = None;
     }
-
-    pub fn queued(&self) -> usize {
-        self.queue.lock().unwrap().items.len()
-    }
 }
 
 /// サーバーから見た受け口。
@@ -404,7 +406,6 @@ impl Sink for Port {
         self.0.push(Item::Packet(pkt));
     }
     fn video_active(&self, on: bool) {
-        self.0.active.store(on, Relaxed);
         log(format!("video active: {on}"));
         self.0.wake.set();
     }

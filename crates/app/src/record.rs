@@ -882,8 +882,8 @@ impl H264 {
                     Err(e) => return Err(e),
                 };
                 match MF_EVENT_TYPE(e.GetType()? as i32) {
-                    METransformNeedInput => self.need += 1,
-                    METransformHaveOutput => match take(&self.mft, self.own) {
+                    x if x == METransformNeedInput => self.need += 1,
+                    x if x == METransformHaveOutput => match take(&self.mft, self.own) {
                         Ok(s) => out.push((s.GetSampleTime()?, bytes(&s)?)),
                         Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                             let t = self.mft.GetOutputAvailableType(0, 0)?;
@@ -891,7 +891,7 @@ impl H264 {
                         }
                         Err(e) => return Err(e),
                     },
-                    METransformDrainComplete => self.drained = true,
+                    x if x == METransformDrainComplete => self.drained = true,
                     _ => {}
                 }
             }

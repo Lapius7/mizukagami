@@ -972,7 +972,6 @@ pub fn run(o: Opts) {
             changed: false,
             outputs: vec![(String::new(), words.t("Windows の既定", "Windows default").into())],
             saved: vec![],
-            folder: PathBuf::new(),
             undo: false,
             keys: Action::ALL.iter().zip(&set.keys).map(|(a, k)| (*a, key_name(*k, words))).collect(),
         };
@@ -1927,6 +1926,9 @@ impl App {
         let now = ms();
         match self.m.phase {
             Phase::Connecting(_) => {
+                if self.sources.first().is_some_and(|s| s.broken.load(Relaxed)) {
+                    return Some(Hint::Broken);
+                }
                 let since = self.sources.first().map_or(0, |s| s.since);
                 (now_ns() - since > 5_000_000_000).then_some(Hint::Slow)
             }
@@ -2023,12 +2025,10 @@ impl App {
                 camera: false,
                 volume: d.volume,
                 muted: self.muted(i),
-                delay_ms: d.delay_ms,
-                paused: false,
                 rect: None,
                 thumb: None,
             });
-            Some(Feed { codec, size: info.map_or((0, 0), |i| (i.width, i.height)), view: d.views[n], camera: d.camera[n], volume: d.volume, muted: self.muted(i), delay_ms: d.delay_ms, secs: ((now_ns() - s.since) / 1_000_000_000) as u32, paused: !s.active.load(Relaxed), away: self.lost.get(&s.key).map(|t| (ms() - t) as f32 / 1000.0).filter(|t| *t >= AWAY), quiet: !s.over() && s.sound_open.load(Relaxed) && now_ns().saturating_sub(s.sound_at.load(Relaxed)) > 10_000_000_000, ..base })
+            Some(Feed { codec, size: info.map_or((0, 0), |i| (i.width, i.height)), view: d.views[n], camera: d.camera[n], volume: d.volume, muted: self.muted(i), secs: ((now_ns() - s.since) / 1_000_000_000) as u32, away: self.lost.get(&s.key).map(|t| (ms() - t) as f32 / 1000.0).filter(|t| *t >= AWAY), quiet: !s.over() && s.sound_open.load(Relaxed) && now_ns().saturating_sub(s.sound_at.load(Relaxed)) > 10_000_000_000, ..base })
         });
         self.m.feeds = feeds;
         self.m.view = (self.px.0 as f32, self.px.1 as f32);

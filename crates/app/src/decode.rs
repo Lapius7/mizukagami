@@ -15,7 +15,6 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stamp {
     pub seq: u64,
-    pub remote_ns: u64,
     pub recv_ns: u64,
 }
 
@@ -29,7 +28,6 @@ pub struct Frame {
     pub depth: u8,
     pub info: SeqInfo,
     pub at: Stamp,
-    pub decoded_ns: u64,
 }
 
 unsafe impl Send for Frame {}
@@ -37,7 +35,6 @@ unsafe impl Sync for Frame {}
 
 pub struct Decoder {
     mft: IMFTransform,
-    pub codec: Codec,
     info: SeqInfo,
     typed: bool,
     waiting: VecDeque<Stamp>,
@@ -103,7 +100,7 @@ impl Decoder {
             t.SetUINT64(&MF_MT_FRAME_RATE, 60 << 32 | 1)?;
             t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &t, 0)?;
-            let mut d = Decoder { mft, codec, info: info.clone(), typed: false, waiting: VecDeque::new(), dev: gpu.dev.clone() };
+            let mut d = Decoder { mft, info: info.clone(), typed: false, waiting: VecDeque::new(), dev: gpu.dev.clone() };
             d.output_type()?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -228,7 +225,6 @@ impl Decoder {
                 depth: if deep { 10 } else { 8 },
                 info: self.info.clone(),
                 at,
-                decoded_ns: receiver_core::clock::now_ns(),
             })
         }
     }
@@ -257,7 +253,7 @@ impl Stand {
         Ok(Stand(make(w, h, DXGI_FORMAT_R8_UNORM, 1, &|i| [bars[i as usize][0], 0])?, make(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, 2, &|i| [bars[i as usize][1], bars[i as usize][2]])?, w, h))
     }
     pub fn frame(&self, info: &SeqInfo, at: Stamp) -> Frame {
-        Frame { y: self.0.clone(), c: self.1.clone(), _sample: None, tex_w: self.2, tex_h: self.3, depth: 8, info: info.clone(), at, decoded_ns: receiver_core::clock::now_ns() }
+        Frame { y: self.0.clone(), c: self.1.clone(), _sample: None, tex_w: self.2, tex_h: self.3, depth: 8, info: info.clone(), at }
     }
 }
 

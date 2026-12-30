@@ -40,8 +40,6 @@ pub fn feed(name: &str, size: (u32, u32), codec: &'static str) -> Feed {
         camera: false,
         volume: 0.8,
         muted: false,
-        delay_ms: 0,
-        paused: false,
         rect: None,
         thumb: None,
     }
@@ -89,7 +87,6 @@ pub fn model(ja: bool) -> Model {
         changed: false,
         outputs: vec![(String::new(), w.t("Windows の既定", "Windows default").into())],
         saved: vec![],
-        folder: "D:\\Videos".into(),
         undo: false,
         keys,
     }
@@ -304,6 +301,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
         go(&format!("hint-{n}"), std, 1.0, LIGHT, with(true, &|m| m.hint = Some(h)), none());
         go(&format!("hint-{n}-en"), std, 1.0, DARK, with(false, &|m| m.hint = Some(h)), none());
     }
+    go("hint-broken", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.hint = Some(Hint::Broken); }), none());
     go("hint-slow", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.hint = Some(Hint::Slow); }), none());
     go("lost", std, 1.0, DARK, with(true, &|m| m.toasts = vec![Toast { id: 1, text: "iPhone との通信が途切れました".into(), tone: Tone::Bad, action: None, until: 1e9 }]), none());
     let one = |m: &mut Model| {

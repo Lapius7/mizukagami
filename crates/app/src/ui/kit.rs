@@ -101,7 +101,6 @@ pub mod glyph {
     pub const WARN: u16 = 0xE7BA;
     pub const HIDE: u16 = 0xED1A;
     pub const WIFI: u16 = 0xE701;
-    pub const SCREEN: u16 = 0xE7F4;
     pub const MORE: u16 = 0xE712;
     pub const UNDO: u16 = 0xE7A7;
     pub const SHOW: u16 = 0xE7B3;
@@ -112,8 +111,6 @@ pub mod glyph {
     pub const LIST: u16 = 0xE728;
     pub const RESET: u16 = 0xE777;
     pub const ADD: u16 = 0xE710;
-    pub const SAVE: u16 = 0xE74E;
-    pub const RIGHT: u16 = 0xE76C;
     pub const HEAD: u16 = 0xE7F6;
     pub const MINI: u16 = 0xE8A7;
     pub const GRIP: u16 = 0xE784;
@@ -122,9 +119,7 @@ pub mod glyph {
     pub const PLUG: u16 = 0xE839;
     pub const REPLAY: u16 = 0xE81C;
     pub const FLIP: u16 = 0xE7C5;
-    pub const EDIT: u16 = 0xE70F;
     pub const VIDEO: u16 = 0xE8EA;
-    pub const UP: u16 = 0xE70E;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -176,7 +171,6 @@ pub enum Look {
     Primary,
     Plain,
     Quiet,
-    Danger,
     /// いまは使えない。
     Off,
 }
@@ -568,7 +562,6 @@ impl Ui {
             Look::Primary => (self.t.accent, self.t.on_accent),
             Look::Plain => (self.t.control, self.t.ink),
             Look::Quiet => (self.t.hover.a(0.0), self.t.ink),
-            Look::Danger => (self.t.control, self.t.danger),
             Look::Off => (self.t.control.a(0.5), self.t.soft.a(0.55)),
         };
         let bg = if look == Look::Primary {

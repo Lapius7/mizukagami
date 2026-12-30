@@ -339,16 +339,6 @@ impl Painter {
     pub fn ring(&self, x: f32, y: f32, r: f32, c: Color, w: f32) {
         unsafe { self.dc.DrawEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: r, radiusY: r }, self.ink(c), w, None) }
     }
-    /// 円弧(角度は度、上が 0、時計回り)。
-    pub fn arc(&self, x: f32, y: f32, r: f32, from: f32, sweep: f32, c: Color, w: f32) {
-        let p = |d: f32| {
-            let a = (d - 90.0).to_radians();
-            (x + r * a.cos(), y + r * a.sin())
-        };
-        let n = (sweep.abs() / 12.0).ceil().max(1.0) as usize;
-        let pts: Vec<_> = (0..=n).map(|i| p(from + sweep * i as f32 / n as f32)).collect();
-        self.path(&pts, false, None, Some((c, w)));
-    }
     pub fn path(&self, pts: &[(f32, f32)], closed: bool, fill: Option<Color>, line: Option<(Color, f32)>) {
         if pts.len() < 2 {
             return;

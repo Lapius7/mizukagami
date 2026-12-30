@@ -111,7 +111,8 @@ fn main() {
                     a.answer_resends();
                     (made, fresh, turns) = (now_ns(), true, turns + 1);
                 }
-                if t + 20_000_000 < now_ns() {
+                // 作り直している間に過ぎた分は送らない
+                if fresh && t + 20_000_000 < now_ns() {
                     continue;
                 }
                 until(t);

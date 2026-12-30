@@ -402,7 +402,6 @@ impl Overlay {
                 match p {
                     Problem::NoNetwork => w.t("ネットワークにつながっていません。Wi‑Fi か LAN につないでください", "No network. Connect to Wi‑Fi or LAN").to_string(),
                     Problem::Port => w.t("受信を始められません。ほかの受信ソフトを終了してください", "Cannot start receiving. Close other AirPlay receivers").to_string(),
-                    Problem::Gpu => w.t("映像の復号を始められません。設定で GPU を変えてください", "Video decoding failed. Try another GPU in Settings").to_string(),
                     Problem::Discovery => w.t("iPhone から見つけられない状態です。設定で接続先を選び直してください", "iPhone cannot find this PC. Choose the adapter in Settings").to_string(),
                 },
             ),
@@ -412,7 +411,7 @@ impl Overlay {
                 match h {
                     Hint::Found => w.t("端末がこの PC を見つけました。選んでも進まないときは、もう一度選んでください", "A device found this PC. If nothing happens, choose it again"),
                     Hint::Reached => w.t("端末とつながりました。端末の操作か準備を待っています", "Reached a device. Waiting for it to continue"),
-                    Hint::Paired | Hint::Slow => w.t("番号を確認しました。端末がつなぎ直すのを待っています", "Code accepted. Waiting for the device to reconnect"),
+                    Hint::Paired | Hint::Slow | Hint::Broken => w.t("番号を確認しました。端末がつなぎ直すのを待っています", "Code accepted. Waiting for the device to reconnect"),
                 }
                 .to_string(),
             ),
@@ -462,10 +461,11 @@ impl Overlay {
         ui.p.text(Rect::new(r.x + 2.0, y - 30.0, r.w, 24.0), m.w.t("つないでいます", "Connecting"), Font::new(14.0), t.soft);
         ui.p.text(Rect::new(r.x, y, r.w + 4.0, f.line()), name, f, t.ink);
         let slow = m.hint == Some(Hint::Slow);
-        let s = if slow { m.w.t("映像がまだ届いていません。届かなければ自動で待機に戻ります", "No video yet. This returns to waiting if none arrives") } else { m.w.t("まもなく映ります", "Your screen will appear shortly") };
+        let broken = m.hint == Some(Hint::Broken);
+        let s = if broken { m.w.t("この PC では、届いた映像を復号できません", "This PC cannot decode the incoming video") } else if slow { m.w.t("映像がまだ届いていません。届かなければ自動で待機に戻ります", "No video yet. This returns to waiting if none arrives") } else { m.w.t("まもなく映ります", "Your screen will appear shortly") };
         ui.p.text(Rect::new(r.x + 2.0, horizon + 24.0, r.w, 24.0), s, Font::new(14.0), t.soft);
-        if slow {
-            let s = m.w.t("戻ったら、端末の一覧からもう一度選んでください", "Then choose this PC again on the device");
+        if slow || broken {
+            let s = if broken { m.w.t("設定の「映像」で「H.265 を使う」を切るか、別の GPU を選んでください", "In Settings → Video, turn off H.265 or choose another GPU") } else { m.w.t("戻ったら、端末の一覧からもう一度選んでください", "Then choose this PC again on the device") };
             ui.p.text(Rect::new(r.x + 2.0, horizon + 48.0, r.w, 24.0), s, Font::new(14.0), t.soft);
         }
     }
