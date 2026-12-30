@@ -962,6 +962,7 @@ pub fn run(o: Opts) {
             dark: false,
             exposed: over.is_none(),
             stats_shared: set.stats_shared,
+            pin_each: false,
             pin: None,
             hint: None,
             frameless: set.frameless,
@@ -1980,7 +1981,7 @@ impl App {
         let m = &mut self.m;
         m.arrange = s.arrange;
         m.wipe = receiver_core::layout::Wipe { hidden: m.wipe.hidden, ..s.wipe };
-        (m.stats, m.stats_shared, m.stats_items, m.stats_corner, m.stats_scale) = (s.stats, s.stats_shared, s.stats_items, s.stats_corner, s.stats_scale);
+        (m.stats, m.stats_shared, m.stats_items, m.stats_corner, m.stats_scale, m.pin_each) = (s.stats, s.stats_shared, s.stats_items, s.stats_corner, s.stats_scale, s.pin == Pin::Always);
         (m.hide_after, m.frameless) = (s.hide_after, s.frameless);
         if m.bar != s.bar {
             m.bar = s.bar.clone();

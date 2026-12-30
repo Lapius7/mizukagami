@@ -440,14 +440,33 @@ impl Overlay {
         } else {
             m.w.t("番号は、画面共有とスクリーンショットには写りません", "The code is hidden from screen shares and screenshots")
         };
-        ui.p.text(Rect::new(r.x + 2.0, horizon + 72.0, r.w, 24.0), s, Font::new(14.0), t.soft);
-        let s = m.w.t("この端末は次から番号なしでつながります", "This device won’t need a code next time");
-        ui.p.text(Rect::new(r.x + 2.0, horizon + 24.0, r.w, 24.0), s, Font::new(14.0), t.soft);
-        let s = m.w.t("入力欄が出ないときは、端末でもう一度選んでください。3分で待機に戻ります", "No prompt? Choose this PC again. The code expires in 3 minutes");
-        ui.p.text(Rect::new(r.x + 2.0, horizon + 48.0, r.w, 24.0), s, Font::new(14.0), t.soft);
-        if ui.button("cancel-pin", Rect::new(r.x + 2.0, horizon + 112.0, 116.0, 36.0), m.w.t("キャンセル", "Cancel"), Look::Plain) {
+        let next = m.w.t("この端末は次から番号なしでつながります", "This device won’t need a code next time");
+        let retry = m.w.t("入力欄が出ないときは、端末でもう一度選んでください。3分で待機に戻ります", "No prompt? Choose this PC again. The code expires in 3 minutes");
+        let y = Self::notes(ui, Rect::new(r.x + 2.0, horizon + 24.0, r.w, 0.0), &[if m.pin_each { "" } else { next }, retry, s]);
+        if ui.button("cancel-pin", Rect::new(r.x + 2.0, y + 16.0, 116.0, 36.0), m.w.t("キャンセル", "Cancel"), Look::Plain) {
             self.cmds.push(Cmd::CancelPin);
         }
+    }
+
+    /// 水面の下の案内。幅に入らないときは、まず文の切れ目で分ける。使った下端を返す。
+    fn notes(ui: &Ui, r: Rect, all: &[&str]) -> f32 {
+        let f = Font::new(14.0);
+        let mut y = r.y;
+        for s in all.iter().filter(|s| !s.is_empty()) {
+            let whole = ui.p.measure(s, f, 4000.0).0 <= r.w;
+            let s = if whole { s.to_string() } else { s.replace('。', "。\n").replace(". ", ".\n").replace("? ", "?\n") };
+            for q in s.lines() {
+                let n = (ui.p.measure(q, f.wrap(), r.w).1 / f.line()).round().max(1.0);
+                if n > 1.0 {
+                    ui.p.text(Rect::new(r.x, y + 2.0, r.w, n * f.line()), q, f.wrap(), ui.t.soft);
+                    y += n * f.line() + 4.0;
+                } else {
+                    ui.p.text(Rect::new(r.x, y, r.w, 24.0), q, f, ui.t.soft);
+                    y += 24.0;
+                }
+            }
+        }
+        y
     }
 
     fn connecting(&mut self, ui: &mut Ui, m: &Model, name: &str, r: Rect, horizon: f32) {
@@ -463,11 +482,12 @@ impl Overlay {
         let slow = m.hint == Some(Hint::Slow);
         let broken = m.hint == Some(Hint::Broken);
         let s = if broken { m.w.t("この PC では、届いた映像を復号できません", "This PC cannot decode the incoming video") } else if slow { m.w.t("映像がまだ届いていません。届かなければ自動で待機に戻ります", "No video yet. This returns to waiting if none arrives") } else { m.w.t("まもなく映ります", "Your screen will appear shortly") };
-        ui.p.text(Rect::new(r.x + 2.0, horizon + 24.0, r.w, 24.0), s, Font::new(14.0), t.soft);
-        if slow || broken {
-            let s = if broken { m.w.t("設定の「映像」で「H.265 を使う」を切るか、別の GPU を選んでください", "In Settings → Video, turn off H.265 or choose another GPU") } else { m.w.t("戻ったら、端末の一覧からもう一度選んでください", "Then choose this PC again on the device") };
-            ui.p.text(Rect::new(r.x + 2.0, horizon + 48.0, r.w, 24.0), s, Font::new(14.0), t.soft);
-        }
+        let more = if slow || broken {
+            if broken { m.w.t("設定の「映像」で「H.265 を使う」を切るか、別の GPU を選んでください", "In Settings → Video, turn off H.265 or choose another GPU") } else { m.w.t("戻ったら、端末の一覧からもう一度選んでください", "Then choose this PC again on the device") }
+        } else {
+            ""
+        };
+        Self::notes(ui, Rect::new(r.x + 2.0, horizon + 24.0, r.w, 0.0), &[s, more]);
     }
 
     /// 窓の操作。待機中は常に、受信中は操作部と一緒に見せる。

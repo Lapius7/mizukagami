@@ -160,6 +160,8 @@ pub struct Model {
     pub exposed: bool,
     /// 映している間に、ほかの端末へ出している番号。
     pub pin: Option<String>,
+    /// 番号を毎回求める設定。
+    pub pin_each: bool,
     /// つながる途中で、いま何を待っているか。
     pub hint: Option<Hint>,
     pub frameless: bool,

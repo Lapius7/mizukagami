@@ -66,6 +66,7 @@ pub fn model(ja: bool) -> Model {
         mini: false,
         stats: false,
         stats_shared: false,
+        pin_each: false,
         exposed: false,
         pin: None,
         dark: false,
@@ -332,6 +333,8 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     go("two-away", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.feeds.iter_mut().flatten().for_each(|f| f.away = Some(8.0)); }), none());
     go("one-away-en", (520.0, 300.0), 1.0, LIGHT, with(false, &|m| { one(m); m.feeds[0].as_mut().unwrap().away = Some(8.0); }), none());
     go("two-pin", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.pin = Some("4827".into()); }), hover(500.0, 300.0));
+    go("pin-each-small", (420.0, 620.0), 1.0, DARK, with(false, &|m| (m.phase, m.pin_each) = (Phase::Pin("4827".into()), true)), none());
+    go("hint-broken-small", (420.0, 620.0), 1.0, LIGHT, with(true, &|m| (m.phase, m.hint) = (Phase::Connecting("iPhone".into()), Some(Hint::Broken))), none());
     go("pin-small", (420.0, 620.0), 1.0, LIGHT, with(true, &|m| m.phase = Phase::Pin("4827".into())), none());
     go("two-hidden-small", (460.0, 345.0), 1.0, LIGHT, with(true, &|m| { two(m); m.wipe.hidden = true; }), hover(200.0, 150.0));
     let menu = |x: f32, y: f32| -> Vec<(f64, Box<dyn Fn(&mut Input)>)> {
