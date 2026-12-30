@@ -55,6 +55,8 @@ pub struct Opts {
     pub mdns: bool,
     /// Windows の音量ミキサーで消音にしたまま鳴らす。取り込みの試験用。
     pub hush: bool,
+    /// 優先度を上げない。上げたときとの比べ用。
+    pub calm: bool,
     /// 二重起動の確認を、この名前で行う。
     pub one: Option<String>,
     /// `秒:操作` の並び。
@@ -1939,6 +1941,7 @@ impl App {
     fn awake(&self) {
         let f = if self.sources.is_empty() { ES_CONTINUOUS } else { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED };
         unsafe { SetThreadExecutionState(f) };
+        crate::hurry(!self.sources.is_empty() && !self.o.calm);
     }
 
     /// 映るまでの間、いま何を待っているか。

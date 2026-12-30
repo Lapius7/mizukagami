@@ -63,6 +63,19 @@ pub fn keep_running() {
     }
 }
 
+/// 受信している間だけ、プロセスの優先度を 1 段上げる。
+/// 復号と表示のスレッドは別に上げてあるが、GPU のドライバーが作るスレッドはプロセスの優先度で動くため、
+/// 重いゲームと一緒に使うと、そこで待たされて映像が溜まる。
+#[cfg(windows)]
+pub fn hurry(on: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows::Win32::System::Threading::*;
+    static NOW: AtomicBool = AtomicBool::new(false);
+    if NOW.swap(on, Relaxed) != on {
+        let _ = unsafe { SetPriorityClass(GetCurrentProcess(), if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) };
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     {
@@ -87,6 +100,7 @@ fn main() {
             mdns: a.iter().any(|x| x == "--mdns"),
             one: get("--one"),
             background: a.iter().any(|x| x == "--background"),
+            calm: a.iter().any(|x| x == "--calm"),
             hush: a.iter().any(|x| x == "--hush"),
             speaker: a.iter().any(|x| x == "--speaker"),
             script: script.split(',').filter_map(|s| s.split_once(':').and_then(|(t, c)| Some((t.trim().parse().ok()?, c.to_string())))).collect(),
