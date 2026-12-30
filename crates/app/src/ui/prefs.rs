@@ -747,7 +747,7 @@ impl Prefs {
             }
         }
         let note = match s.pin {
-            Pin::Once => w.t("一度番号を入れた端末は、次からそのままつながります", "Devices that entered a code connect freely afterwards"),
+            Pin::Once => w.t("入力した端末は、次から番号なしでつながります", "Devices that entered a code connect freely afterwards"),
             Pin::Always => w.t("つなぐたびに、番号の入力を求めます", "Asks for a code on every connection"),
             Pin::Off => w.t("同じネットワークの誰でも映せます", "Anyone on this network can connect"),
         };

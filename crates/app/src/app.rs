@@ -236,9 +236,13 @@ fn watchman() {
         }
         true.into()
     }
-    std::thread::spawn(|| loop {
-        let _ = unsafe { EnumWindows(Some(each), LPARAM(0)) };
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    std::thread::spawn(|| {
+        // CPU を測るときに、試験でしか動かないこの分を除けるようにする
+        log(format!("watchman thread {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }));
+        loop {
+            let _ = unsafe { EnumWindows(Some(each), LPARAM(0)) };
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     });
 }
 fn push(e: Ev) {
@@ -1600,7 +1604,12 @@ impl App {
             }
             Ev::Wheel(d) => i.wheel += d,
             Ev::Key(c) => {
-                let m = mods();
+                let mut m = mods();
+                if self.o.test.is_some() {
+                    // 試験の操作に、利用者がほかの窓で押しているキーを混ぜない
+                    log(format!("key {c:#x}, keyboard modifiers {m}"));
+                    m = 0;
+                }
                 if self.ui.typing() {
                     if c == 0x56 && m == 1 {
                         let t = if self.o.test.is_some() { None } else { crate::side::paste(self.hwnd) };
