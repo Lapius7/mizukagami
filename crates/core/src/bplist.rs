@@ -19,6 +19,36 @@ pub enum Value {
 }
 
 impl Value {
+    /// 調査用の要約。値は、個人や端末を特定しない項目だけを出す。
+    pub fn outline(&self) -> String {
+        const OPEN: &[&str] = &[
+            "type", "ct", "spf", "sr", "ch", "audioFormat", "latencyMin", "latencyMax", "redundantAudio", "isMedia", "usingScreen",
+            "supportsDynamicStreamID", "et", "timingProtocol", "isScreenMirroringSession", "osVersion", "osBuildVersion", "model",
+            "sourceVersion", "isMultiSelectAirPlay", "audioMode", "timestampInfo",
+        ];
+        match self {
+            Value::Dict(d) => {
+                let v: Vec<String> = d
+                    .iter()
+                    .take(60)
+                    .map(|(k, v)| {
+                        let k: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+                        match v {
+                            Value::Dict(_) | Value::Array(_) => format!("{k}={}", v.outline()),
+                            _ if !OPEN.contains(&k.as_str()) => k,
+                            Value::Int(i) => format!("{k}={i}"),
+                            Value::Bool(b) => format!("{k}={b}"),
+                            Value::Str(s) => format!("{k}={}", s.chars().filter(|c| c.is_ascii_graphic()).take(24).collect::<String>()),
+                            _ => k,
+                        }
+                    })
+                    .collect();
+                format!("{{{}}}", v.join(" "))
+            }
+            Value::Array(a) => format!("[{}]", a.iter().take(8).map(|v| v.outline()).collect::<Vec<_>>().join(", ")),
+            _ => "…".into(),
+        }
+    }
     pub fn dict() -> Value {
         Value::Dict(BTreeMap::new())
     }

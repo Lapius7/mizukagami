@@ -52,7 +52,7 @@ macro_rules! choice {
     };
 }
 
-choice!(Quality { #[default] Fast = "fast", Fine = "fine", Custom = "custom" });
+choice!(Quality { Fast = "fast", #[default] Fine = "fine", Custom = "custom" });
 choice!(Theme { #[default] System = "system", Light = "light", Dark = "dark" });
 choice!(Lang { #[default] System = "system", Ja = "ja", En = "en" });
 choice!(

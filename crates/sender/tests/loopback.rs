@@ -332,7 +332,8 @@ fn audio_with_loss_and_reordering() {
         assert!(first.abs_diff(t0 - CLOCK_SHIFT) < 5_000_000);
         let last = s.ts.last().unwrap().unwrap();
         let want = (s.ts.len() as u64 - 1) * 480 * 1_000_000_000 / 44100;
-        assert!((last - first).abs_diff(want) < 100_000, "{} {}", last - first, want);
+        // 時計合わせは送信中も精度が上がるので、その分(1 ms 未満)のずれは許す
+        assert!((last - first).abs_diff(want) < 1_000_000, "{} {}", last - first, want);
         assert!(!s.pcm.iter().any(|v| !v.is_finite()));
         (s.pcm.clone(), s.lost)
     };

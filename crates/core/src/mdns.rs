@@ -214,7 +214,18 @@ fn answer(all: &[Record], q: &Question, known: &[Record]) -> (Vec<Record>, Vec<R
     (hit, extra)
 }
 
+/// 探されているか、実際に何と名乗っているか。つながらないときの手がかりにする。
+#[derive(Default)]
+pub struct Status {
+    pub name: Mutex<String>,
+    /// ほかの機器から届いた問い合わせの数。
+    pub heard: AtomicU32,
+    /// そのうち、この受信側を探していた数。
+    pub asked: AtomicU32,
+}
+
 pub struct Mdns {
+    pub status: Arc<Status>,
     stop: Arc<AtomicBool>,
     changed: Arc<AtomicU32>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -243,6 +254,7 @@ fn open(ip: Ipv4Addr) -> io::Result<UdpSocket> {
 impl Mdns {
     pub fn start(ips: &[Ipv4Addr], port: u16, profile: Arc<RwLock<Profile>>) -> io::Result<Mdns> {
         let (stop, changed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+        let status = Arc::new(Status::default());
         let mut threads = vec![];
         let host = format!("{}-{}", crate::brand::ID, random::<4>().map(|b| format!("{b:02x}")).concat());
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
@@ -250,7 +262,8 @@ impl Mdns {
             match open(*ip) {
                 Ok(s) => {
                     let (ip, stop, changed, profile, host) = (*ip, stop.clone(), changed.clone(), profile.clone(), host.clone());
-                    threads.push(std::thread::spawn(move || run(s, ip, port, &host, &profile, &stop, &changed)));
+                    let st = status.clone();
+                    threads.push(std::thread::spawn(move || run(s, ip, port, &host, &profile, &stop, &changed, &st)));
                 }
                 Err(e) => last = e,
             }
@@ -258,7 +271,7 @@ impl Mdns {
         if threads.is_empty() {
             return Err(last);
         }
-        Ok(Mdns { stop, changed, threads: Mutex::new(threads) })
+        Ok(Mdns { status, stop, changed, threads: Mutex::new(threads) })
     }
     /// 名前や機能を変えた後に呼ぶ。古い名前を取り下げ、新しい名前を知らせる。
     pub fn refresh(&self) {
@@ -275,7 +288,8 @@ impl Drop for Mdns {
     }
 }
 
-fn run(s: UdpSocket, ip: Ipv4Addr, port: u16, host: &str, profile: &RwLock<Profile>, stop: &AtomicBool, changed: &AtomicU32) {
+#[allow(clippy::too_many_arguments)]
+fn run(s: UdpSocket, ip: Ipv4Addr, port: u16, host: &str, profile: &RwLock<Profile>, stop: &AtomicBool, changed: &AtomicU32, status: &Status) {
     let group = SocketAddr::V4(SocketAddrV4::new(GROUP, PORT));
     let mut b = [0u8; 9000];
     let goodbye = |all: &[Record]| {
@@ -314,6 +328,7 @@ fn run(s: UdpSocket, ip: Ipv4Addr, port: u16, host: &str, profile: &RwLock<Profi
                 }
             }
         }
+        *status.name.lock().unwrap() = p.name.clone();
         let mut announce = vec![0u64, 1000, 3000];
         let start = Instant::now();
         loop {
@@ -341,6 +356,8 @@ fn run(s: UdpSocket, ip: Ipv4Addr, port: u16, host: &str, profile: &RwLock<Profi
             if !matches!(from.ip(), IpAddr::V4(_)) {
                 continue;
             }
+            let other = from.ip() != IpAddr::V4(ip);
+            status.heard.fetch_add(other as u32, Ordering::Relaxed);
             let legacy = from.port() != PORT;
             let (mut hits, mut extra): (Vec<Record>, Vec<Record>) = (vec![], vec![]);
             let mut unicast = legacy;
@@ -353,6 +370,7 @@ fn run(s: UdpSocket, ip: Ipv4Addr, port: u16, host: &str, profile: &RwLock<Profi
             if hits.is_empty() {
                 continue;
             }
+            status.asked.fetch_add(other as u32, Ordering::Relaxed);
             let mut seen: Vec<Record> = vec![];
             for e in extra {
                 if !hits.iter().chain(&seen).any(|x| x.kind == e.kind && same(&x.name, &e.name)) {

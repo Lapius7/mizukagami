@@ -91,10 +91,12 @@ pub struct Source {
     /// つながった時刻。
     pub since: u64,
     wake: Arc<Event>,
+    /// 大きさや接続の状態が変わったことを、画面側へ知らせる。
+    notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Source {
-    pub fn new(id: SourceId, device: DeviceInfo, gpu: Arc<Gpu>, output: &str, wake: Arc<Event>) -> Arc<Source> {
+    pub fn new(id: SourceId, device: DeviceInfo, gpu: Arc<Gpu>, output: &str, wake: Arc<Event>, notify: Arc<dyn Fn() + Send + Sync>) -> Arc<Source> {
         let s = Arc::new(Source {
             id,
             device,
@@ -116,6 +118,7 @@ impl Source {
             mix: Mutex::default(),
             since: now_ns(),
             wake,
+            notify,
         });
         let s2 = s.clone();
         let _ = std::thread::Builder::new().name("decode".into()).spawn(move || s2.run());
@@ -200,7 +203,6 @@ impl Source {
                     }
                     seq += 1;
                     let at = Stamp { seq, remote_ns: p.remote_ns, recv_ns: p.recv_ns };
-                    let t0 = now_ns();
                     let r = match head.take() {
                         Some(mut h) => {
                             h.extend_from_slice(&p.data);
@@ -208,10 +210,6 @@ impl Source {
                         }
                         None => d.decode(&p.data, at, &mut out),
                     };
-                    let t1 = now_ns();
-                    if t1 - t0 > 10_000_000 || t0 - p.recv_ns > 10_000_000 {
-                        log(format!("SLOW decode {:.1} wait {:.1} seq {seq}", (t1 - t0) as f64 / 1e6, (t0 - p.recv_ns) as f64 / 1e6));
-                    }
                     if let Err(e) = r {
                         if self.stats.failed.fetch_add(1, Relaxed) < 5 {
                             log(format!("decode: {:08x}", e.code().0));
@@ -219,8 +217,12 @@ impl Source {
                     }
                     self.stats.decoded.fetch_add(out.len() as u64, Relaxed);
                     if let Some(f) = out.drain(..).next_back() {
-                        *self.latest.lock().unwrap() = Some(Arc::new(f));
+                        let size = (f.info.width, f.info.height);
+                        let old = self.latest.lock().unwrap().replace(Arc::new(f));
                         self.wake.set();
+                        if old.is_none_or(|o| (o.info.width, o.info.height) != size) {
+                            (self.notify)();
+                        }
                     }
                 }
             }
@@ -301,6 +303,7 @@ impl Sink for Port {
     }
     fn video_active(&self, on: bool) {
         self.0.active.store(on, Relaxed);
+        log(format!("video active: {on}"));
         self.0.wake.set();
     }
     fn video_stopped(&self) {}
@@ -346,5 +349,6 @@ impl Sink for Port {
         self.0.ready.notify_all();
         self.0.room.notify_all();
         self.0.wake.set();
+        (self.0.notify)();
     }
 }

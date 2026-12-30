@@ -217,6 +217,7 @@ fn listen(l: TcpListener, sh: Arc<Shared>) {
                     continue;
                 }
                 sh.connections.fetch_add(1, Ordering::AcqRel);
+                sh.host.log("connection opened");
                 let sh2 = sh.clone();
                 let r = std::thread::Builder::new().name("rtsp".into()).spawn(move || {
                     if let Err(e) = serve(s, peer, &sh2) {
@@ -378,6 +379,7 @@ fn serve(stream: TcpStream, peer: SocketAddr, sh: &Shared) -> io::Result<()> {
         if r.method != "RECORD" {
             resp.headers.push(("Audio-Jack-Status", "connected; type=digital".into()));
         }
+        st.trace(&r, &resp);
         if resp.close {
             resp.headers.push(("Connection", "close".into()));
         }
@@ -395,6 +397,24 @@ fn serve(stream: TcpStream, peer: SocketAddr, sh: &Shared) -> io::Result<()> {
 impl State<'_> {
     fn log(&self, s: &str) {
         self.sh.host.log(s);
+    }
+
+    /// どこまで進んだかを追えるように残す。番地や名前が入る URL と本文は書かない。
+    fn trace(&self, r: &Request, out: &Response) {
+        const KNOWN: &[&str] = &["/info", "/pair-setup", "/pair-verify", "/pair-pin-start", "/pair-setup-pin", "/fp-setup", "/feedback", "/command", "/audioMode"];
+        const METHODS: &[&str] = &["GET", "POST", "OPTIONS", "SETUP", "RECORD", "GET_PARAMETER", "SET_PARAMETER", "FLUSH", "TEARDOWN"];
+        let path = KNOWN.iter().find(|k| r.url.split('?').next() == Some(k)).copied().unwrap_or("");
+        // 2 秒ごとの生存確認は残さない
+        if path == "/feedback" {
+            return;
+        }
+        let method = METHODS.iter().find(|m| **m == r.method).copied().unwrap_or("OTHER");
+        self.log(&format!("rtsp {method} {path} body={} -> {} body={}", r.body.len(), out.status.0, out.body.len()));
+        if method == "SETUP" {
+            if let Some(q) = bplist::parse(&r.body) {
+                self.log(&format!("  setup {}", q.outline()));
+            }
+        }
     }
 
     fn handle(&mut self, r: &Request, out: &mut Response) {

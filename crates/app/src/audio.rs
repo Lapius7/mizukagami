@@ -47,6 +47,9 @@ pub fn outputs() -> Vec<Output> {
     }
 }
 
+/// 試験で、鳴らすはずだった音(48 kHz、2 チャンネル、f32)を残す先。
+pub static DUMP: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
 /// 送信元 1 台分の音声。
 pub struct Voice {
     queue: Mutex<VecDeque<f32>>,
@@ -181,6 +184,10 @@ impl Voice {
             let want = (t.elapsed().as_secs_f64() * 48000.0) as u64;
             m.fill(self, (want - done) as usize, 0.0, &mut out);
             done = want;
+            if let Some(f) = DUMP.lock().unwrap().as_mut() {
+                let b: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let _ = std::io::Write::write_all(f, &b);
+            }
         }
         Ok(())
     }

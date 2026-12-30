@@ -2,11 +2,15 @@
 #![cfg_attr(not(windows), allow(unused))]
 
 #[cfg(windows)]
+mod app;
+#[cfg(windows)]
 mod audio;
 #[cfg(windows)]
 mod decode;
 #[cfg(windows)]
 mod gfx;
+#[cfg(windows)]
+mod net;
 #[cfg(windows)]
 mod record;
 #[cfg(windows)]
@@ -16,7 +20,7 @@ mod source;
 #[cfg(windows)]
 mod stage;
 #[cfg(windows)]
-mod thin;
+mod ui;
 #[cfg(windows)]
 mod util;
 
@@ -59,5 +63,27 @@ pub fn keep_running() {
 
 fn main() {
     #[cfg(windows)]
-    thin::main();
+    {
+        let a: Vec<String> = std::env::args().collect();
+        let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+        if let Some(dir) = get("--gallery") {
+            thread_role(Role::Work);
+            let gpu = std::sync::Arc::new(gfx::Gpu::new("").unwrap());
+            if a.iter().any(|x| x == "--icon") {
+                return ui::gallery::icons(&gpu, std::path::Path::new(&dir));
+            }
+            ui::gallery::run(&gpu, std::path::Path::new(&dir));
+            return;
+        }
+        let home = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default();
+        let script = get("--do").unwrap_or_default();
+        app::run(app::Opts {
+            dir: get("--dir").map(Into::into).unwrap_or_else(|| home.join(receiver_core::brand::NAME)),
+            test: get("--test-port").and_then(|p| p.parse().ok()),
+            seconds: get("--seconds").and_then(|s| s.parse().ok()).unwrap_or(20.0),
+            gpu: get("--gpu").unwrap_or_default(),
+            speaker: a.iter().any(|x| x == "--speaker"),
+            script: script.split(',').filter_map(|s| s.split_once(':').and_then(|(t, c)| Some((t.trim().parse().ok()?, c.to_string())))).collect(),
+        });
+    }
 }

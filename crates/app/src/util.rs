@@ -28,15 +28,25 @@ impl Drop for Event {
     }
 }
 
-static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static LOG: Mutex<Option<(std::fs::File, u32)>> = Mutex::new(None);
 
+/// 記録は手元のファイルにだけ残す。前回の分は `.old` として 1 つだけ残す。
 pub fn log_to(path: &std::path::Path) {
-    *LOG.lock().unwrap() = std::fs::File::create(path).ok();
+    let _ = std::fs::rename(path, path.with_extension("old.txt"));
+    *LOG.lock().unwrap() = std::fs::File::create(path).ok().map(|f| (f, 0));
 }
 
-/// 記録は `--log` を付けたときだけ書く。端末の名前や番地は書かない。
+/// 端末の名前、番地、鍵、PIN は渡さない。
 pub fn log(line: impl AsRef<str>) {
-    if let Some(f) = LOG.lock().unwrap().as_mut() {
-        let _ = writeln!(f, "{:9.3} {}", receiver_core::clock::now_ns() as f64 / 1e9 - 1.0, line.as_ref());
+    if let Some((f, n)) = LOG.lock().unwrap().as_mut() {
+        *n += 1;
+        // 長く動かしても、際限なく大きくしない
+        if *n < 40_000 {
+            let _ = writeln!(f, "{:9.3} {}", receiver_core::clock::now_ns() as f64 / 1e9 - 1.0, line.as_ref());
+        }
     }
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }

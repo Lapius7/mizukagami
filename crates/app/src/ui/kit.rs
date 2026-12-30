@@ -1,0 +1,785 @@
+//! 操作の部品。毎回その場で並べて描き、動きと選択の状態だけを名前ごとに覚える。
+
+use super::paint::*;
+use receiver_core::layout::Rect;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+pub type Id = u64;
+
+pub fn id(k: impl Hash) -> Id {
+    let mut h = DefaultHasher::new();
+    k.hash(&mut h);
+    h.finish() | 1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub dark: bool,
+    pub paper: Color,
+    pub water: Color,
+    pub panel: Color,
+    pub control: Color,
+    pub hover: Color,
+    pub press: Color,
+    pub line: Color,
+    pub ink: Color,
+    pub soft: Color,
+    pub accent: Color,
+    pub on_accent: Color,
+    pub tint: Color,
+    pub danger: Color,
+    pub focus: Color,
+}
+
+pub const LIGHT: Palette = Palette {
+    dark: false,
+    paper: rgb(0xF3F6F5),
+    water: rgb(0xDCE8E6),
+    panel: rgb(0xFFFFFF),
+    control: rgb(0xE6ECEA),
+    hover: rgb(0xDAE3E0),
+    press: rgb(0xCDD8D5),
+    line: Color(0.06, 0.16, 0.15, 0.13),
+    ink: rgb(0x14201F),
+    soft: rgb(0x52635F),
+    accent: rgb(0x0B6B63),
+    on_accent: rgb(0xFFFFFF),
+    tint: rgb(0xD3E7E3),
+    danger: rgb(0xC4313A),
+    focus: rgb(0x0B6B63),
+};
+
+pub const DARK: Palette = Palette {
+    dark: true,
+    paper: rgb(0x141C1B),
+    water: rgb(0x0A100F),
+    panel: rgb(0x192221),
+    control: rgb(0x243130),
+    hover: rgb(0x2E3D3B),
+    press: rgb(0x384A47),
+    line: Color(0.85, 0.96, 0.93, 0.13),
+    ink: rgb(0xE8EFED),
+    soft: rgb(0x9DAFAB),
+    accent: rgb(0x78D0C2),
+    on_accent: rgb(0x07211E),
+    tint: rgb(0x1E3A37),
+    danger: rgb(0xFF7B7F),
+    focus: rgb(0x78D0C2),
+};
+
+/// 映像の上に置く操作部。明暗の設定によらず、映像の邪魔をしない濃い色にする。
+pub const OVER: Palette = Palette {
+    paper: Color(0.055, 0.078, 0.075, 0.93),
+    panel: Color(0.055, 0.078, 0.075, 0.96),
+    control: Color(1.0, 1.0, 1.0, 0.08),
+    hover: Color(1.0, 1.0, 1.0, 0.13),
+    press: Color(1.0, 1.0, 1.0, 0.20),
+    line: Color(1.0, 1.0, 1.0, 0.13),
+    tint: Color(0.47, 0.82, 0.76, 0.20),
+    ..DARK
+};
+
+pub mod glyph {
+    pub const VOLUME: u16 = 0xE767;
+    pub const MUTE: u16 = 0xE74F;
+    pub const CAMERA: u16 = 0xE722;
+    pub const FULL: u16 = 0xE740;
+    pub const UNFULL: u16 = 0xE73F;
+    pub const PIN: u16 = 0xE718;
+    pub const SETTINGS: u16 = 0xE713;
+    pub const CLOSE: u16 = 0xE8BB;
+    pub const MIN: u16 = 0xE921;
+    pub const MAX: u16 = 0xE922;
+    pub const RESTORE: u16 = 0xE923;
+    pub const ROTATE: u16 = 0xE7AD;
+    pub const SWAP: u16 = 0xE8AB;
+    pub const CROP: u16 = 0xE7A8;
+    pub const FOLDER: u16 = 0xE8B7;
+    pub const CHECK: u16 = 0xE73E;
+    pub const DOWN: u16 = 0xE70D;
+    pub const WARN: u16 = 0xE7BA;
+    pub const HIDE: u16 = 0xED1A;
+    pub const CHART: u16 = 0xE9D9;
+    pub const WIFI: u16 = 0xE701;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    pub code: u16,
+    pub mods: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Input {
+    pub at: (f32, f32),
+    pub inside: bool,
+    pub down: bool,
+    pub pressed: bool,
+    pub released: bool,
+    pub right: bool,
+    pub double: bool,
+    pub wheel: f32,
+    pub keys: Vec<Press>,
+    /// 確定した文字(変換を終えたものを含む)。
+    pub text: String,
+}
+
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0d;
+pub const VK_ESCAPE: u16 = 0x1b;
+pub const VK_SPACE: u16 = 0x20;
+pub const VK_LEFT: u16 = 0x25;
+pub const VK_UP: u16 = 0x26;
+pub const VK_RIGHT: u16 = 0x27;
+pub const VK_DOWN: u16 = 0x28;
+pub const VK_HOME: u16 = 0x24;
+pub const VK_END: u16 = 0x23;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cursor {
+    Arrow,
+    Hand,
+    Move,
+    SizeWE,
+    SizeNS,
+    SizeNWSE,
+    SizeNESW,
+    Text,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Look {
+    Primary,
+    Plain,
+    Quiet,
+    Danger,
+}
+
+struct Anim {
+    now: f32,
+    seen: u64,
+}
+
+struct Tip {
+    id: Id,
+    since: u64,
+    at: Rect,
+    text: String,
+    up: bool,
+}
+
+pub struct Ui {
+    pub p: Painter,
+    pub t: Palette,
+    pub input: Input,
+    /// ミリ秒。
+    pub now: f64,
+    dt: f32,
+    frame: u64,
+    hot: Id,
+    pub active: Id,
+    pub focus: Id,
+    /// キーボードで動かしたときだけ、選択の枠を見せる。
+    pub ring: bool,
+    order: Vec<(Id, Rect)>,
+    last_order: Vec<(Id, Rect)>,
+    anims: HashMap<Id, Anim>,
+    /// まだ動いているので、続けて描く必要がある。
+    pub busy: bool,
+    pub cursor: Cursor,
+    pub still: bool,
+    tip: Option<Tip>,
+    tip_wanted: Option<Tip>,
+    pub popup: Option<Popup>,
+    pub popup_result: Option<(Id, usize)>,
+    /// 上に重なるものがあるとき、下の部品は反応させない。
+    pub blocked: Option<Rect>,
+    /// 手がかりを出す遅延の後に、もう一度描く時刻。
+    pub again: Option<f64>,
+}
+
+/// 入力中の文字。`at` は文字の境目、`from` は選択の始点。
+#[derive(Clone, Default)]
+pub struct Edit {
+    pub text: Vec<char>,
+    pub at: usize,
+    pub from: usize,
+    scroll: f32,
+}
+
+impl Edit {
+    pub fn new(s: &str) -> Edit {
+        let text: Vec<char> = s.chars().collect();
+        Edit { at: text.len(), from: text.len(), text, scroll: 0.0 }
+    }
+    pub fn string(&self) -> String {
+        self.text.iter().collect()
+    }
+    fn range(&self) -> (usize, usize) {
+        (self.at.min(self.from), self.at.max(self.from))
+    }
+    pub fn selected(&self) -> String {
+        let (a, b) = self.range();
+        self.text[a..b].iter().collect()
+    }
+    pub fn insert(&mut self, s: &str) {
+        let (a, b) = self.range();
+        let v: Vec<char> = s.chars().filter(|c| !c.is_control()).collect();
+        self.at = a + v.len();
+        self.from = self.at;
+        self.text.splice(a..b, v);
+        self.text.truncate(200);
+        self.at = self.at.min(self.text.len());
+        self.from = self.at;
+    }
+    fn go(&mut self, to: usize, keep: bool) {
+        self.at = to.min(self.text.len());
+        if !keep {
+            self.from = self.at;
+        }
+    }
+}
+
+pub struct Popup {
+    pub id: Id,
+    pub at: Rect,
+    pub items: Vec<String>,
+    pub selected: usize,
+    pub cursor: usize,
+    fresh: bool,
+}
+
+impl Ui {
+    pub fn new(p: Painter, t: Palette) -> Ui {
+        Ui {
+            p,
+            t,
+            input: Input::default(),
+            now: 0.0,
+            dt: 0.0,
+            frame: 0,
+            hot: 0,
+            active: 0,
+            focus: 0,
+            ring: false,
+            order: vec![],
+            last_order: vec![],
+            anims: HashMap::new(),
+            busy: false,
+            cursor: Cursor::Arrow,
+            still: false,
+            tip: None,
+            tip_wanted: None,
+            popup: None,
+            popup_result: None,
+            blocked: None,
+            again: None,
+        }
+    }
+
+    /// 部品を 1 枚描く。
+    pub fn paint<T>(&mut self, clear: Color, sync: u32, f: impl FnOnce(&mut Ui) -> T) -> windows::core::Result<T> {
+        self.p.open(clear)?;
+        let r = f(self);
+        self.finish();
+        self.p.close(sync)?;
+        Ok(r)
+    }
+
+    pub fn begin(&mut self, now: f64) {
+        self.dt = ((now - self.now) as f32).clamp(1.0, 34.0);
+        self.now = now;
+        self.frame += 1;
+        self.busy = false;
+        self.again = None;
+        self.cursor = Cursor::Arrow;
+        self.order.clear();
+        self.tip_wanted = None;
+        self.popup_result = None;
+        if self.input.pressed {
+            self.ring = false;
+        }
+        self.popup_input();
+        // Tab で次の部品へ
+        let keys = std::mem::take(&mut self.input.keys);
+        for k in &keys {
+            if k.code == VK_TAB && k.mods & 3 == 0 && !self.last_order.is_empty() {
+                let n = self.last_order.len();
+                let i = self.last_order.iter().position(|o| o.0 == self.focus);
+                let j = match (i, k.mods & 4 != 0) {
+                    (None, false) => 0,
+                    (None, true) => n - 1,
+                    (Some(i), false) => (i + 1) % n,
+                    (Some(i), true) => (i + n - 1) % n,
+                };
+                self.focus = self.last_order[j].0;
+                self.ring = true;
+            } else {
+                self.input.keys.push(*k);
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.draw_popup();
+        self.draw_tip();
+        if !self.order.iter().any(|o| o.0 == self.focus) {
+            self.focus = 0;
+        }
+        std::mem::swap(&mut self.order, &mut self.last_order);
+        let f = self.frame;
+        self.anims.retain(|_, a| f - a.seen < 600);
+    }
+
+    /// 1 回分の入力を使い終えた。
+    pub fn end_input(&mut self) {
+        if !self.input.down {
+            self.active = 0;
+        }
+        self.input.pressed = false;
+        self.input.released = false;
+        self.input.right = false;
+        self.input.double = false;
+        self.input.wheel = 0.0;
+        self.input.keys.clear();
+        self.input.text.clear();
+    }
+
+    /// 選択中の部品の場所。画面外なら見える所まで送るのに使う。
+    pub fn focus_rect(&self) -> Option<Rect> {
+        self.last_order.iter().find(|o| o.0 == self.focus).map(|o| o.1)
+    }
+
+    /// 目標へ滑らかに近づく値。`ms` はおおよその長さ。
+    pub fn ease(&mut self, k: Id, to: f32, ms: f32) -> f32 {
+        let (dt, frame, still) = (self.dt, self.frame, self.still);
+        let a = self.anims.entry(k).or_insert(Anim { now: to, seen: frame });
+        if frame - a.seen > 1 && a.seen != frame {
+            // しばらく描いていなかった。途中から再開せず、目標に合わせる
+            if frame - a.seen > 30 {
+                a.now = to;
+            }
+        }
+        a.seen = frame;
+        if still {
+            a.now = to;
+        } else {
+            a.now += (to - a.now) * (1.0 - (-dt * 4.0 / ms).exp());
+            if (a.now - to).abs() < 0.004 {
+                a.now = to;
+            } else {
+                self.busy = true;
+            }
+        }
+        a.now
+    }
+    pub fn known(&self, k: Id) -> bool {
+        self.anims.contains_key(&k)
+    }
+    /// 次に描き始めるときの値を決めておく。
+    pub fn preset(&mut self, k: Id, v: f32) {
+        self.anims.insert(k, Anim { now: v, seen: self.frame });
+    }
+
+    pub fn over(&self, r: &Rect) -> bool {
+        self.input.inside
+            && r.contains(self.input.at.0, self.input.at.1)
+            && !self.blocked.is_some_and(|b| b.contains(self.input.at.0, self.input.at.1))
+            && self.popup.is_none()
+    }
+
+    pub fn key(&mut self, code: u16) -> bool {
+        match self.input.keys.iter().position(|k| k.code == code && k.mods == 0) {
+            Some(i) => {
+                self.input.keys.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 押せる場所。(乗っている, 押している, 決定した)
+    pub fn press(&mut self, k: Id, r: Rect) -> (bool, bool, bool) {
+        self.order.push((k, r));
+        let over = self.over(&r);
+        if over && (self.active == 0 || self.active == k) {
+            self.hot = k;
+            self.cursor = Cursor::Hand;
+        }
+        if over && self.input.pressed {
+            self.active = k;
+            self.focus = k;
+        }
+        let mut hit = over && self.active == k && self.input.released;
+        if self.focus == k && self.ring && self.popup.is_none() && (self.key(VK_RETURN) || self.key(VK_SPACE)) {
+            hit = true;
+        }
+        (over, over && self.active == k && self.input.down, hit)
+    }
+
+    pub fn focus_ring(&mut self, k: Id, r: Rect, radius: f32) {
+        if self.focus == k && self.ring {
+            let o = Rect::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0);
+            self.p.stroke(o, radius + 3.0, self.t.focus, 2.0);
+        }
+    }
+
+    pub fn tip(&mut self, k: Id, r: Rect, text: &str, up: bool) {
+        if self.over(&r) && self.active == 0 && !text.is_empty() {
+            let since = self.tip.as_ref().filter(|t| t.id == k).map_or(self.now as u64, |t| t.since);
+            self.tip_wanted = Some(Tip { id: k, since, at: r, text: text.into(), up });
+        }
+    }
+
+    fn draw_tip(&mut self) {
+        self.tip = self.tip_wanted.take();
+        let Some(t) = &self.tip else { return };
+        let wait = 450.0 - (self.now - t.since as f64);
+        if wait > 0.0 {
+            let n = self.now + wait;
+            self.again = Some(self.again.map_or(n, |a| a.min(n)));
+            return;
+        }
+        let f = Font::new(12.0);
+        let (w, _) = self.p.measure(&t.text, f, 400.0);
+        let (pw, ph) = self.p.dips();
+        let w = w + 18.0;
+        let y = if t.up { t.at.y - 36.0 } else { t.at.bottom() + 8.0 };
+        let r = Rect::new((t.at.x + (t.at.w - w) / 2.0).clamp(6.0, (pw - w - 6.0).max(6.0)), y.clamp(4.0, ph - 32.0), w, 28.0);
+        self.p.shadow(r, 6.0, 8.0, 0.25);
+        let (bg, fg) = if self.t.dark { (rgb(0xE8EFED), rgb(0x14201F)) } else { (rgb(0x14201F), rgb(0xF3F6F5)) };
+        self.p.fill(r, 6.0, bg);
+        self.p.text(r, &t.text, f.center(), fg);
+    }
+
+    fn tone(&mut self, k: Id, over: bool, down: bool, base: Color) -> Color {
+        let h = self.ease(id((k, "h")), over as u8 as f32, 110.0);
+        let d = self.ease(id((k, "d")), down as u8 as f32, 60.0);
+        base.mix(self.t.hover, h).mix(self.t.press, d)
+    }
+
+    pub fn button(&mut self, key: impl Hash, r: Rect, label: &str, look: Look) -> bool {
+        self.icon_label(key, r, 0, label, look)
+    }
+
+    pub fn icon_label(&mut self, key: impl Hash, r: Rect, glyph: u16, label: &str, look: Look) -> bool {
+        let k = id(key);
+        let (over, down, hit) = self.press(k, r);
+        let (base, ink) = match look {
+            Look::Primary => (self.t.accent, self.t.on_accent),
+            Look::Plain => (self.t.control, self.t.ink),
+            Look::Quiet => (self.t.hover.a(0.0), self.t.ink),
+            Look::Danger => (self.t.control, self.t.danger),
+        };
+        let bg = if look == Look::Primary {
+            let h = self.ease(id((k, "h")), over as u8 as f32, 110.0);
+            let d = self.ease(id((k, "d")), down as u8 as f32, 60.0);
+            base.mix(self.t.ink, 0.10 * h + 0.10 * d)
+        } else {
+            self.tone(k, over, down, base)
+        };
+        self.p.fill(r, 8.0, bg);
+        let f = Font::new(13.5).weight(if look == Look::Primary { 600 } else { 500 });
+        if glyph != 0 {
+            let w = self.p.measure(label, f, r.w).0;
+            let x = r.x + (r.w - w - 24.0) / 2.0;
+            self.p.icon(Rect::new(x, r.y, 16.0, r.h), glyph, 14.0, ink);
+            self.p.text(Rect::new(x + 24.0, r.y, w + 2.0, r.h), label, f, ink);
+        } else {
+            self.p.text(r.inset(4.0), label, f.center(), ink);
+        }
+        self.focus_ring(k, r, 8.0);
+        hit
+    }
+
+    pub fn icon_button(&mut self, key: impl Hash, r: Rect, glyph: u16, tip: &str, on: bool) -> bool {
+        self.icon_sized(key, r, glyph, 16.0, tip, on)
+    }
+
+    pub fn icon_sized(&mut self, key: impl Hash, r: Rect, glyph: u16, size: f32, tip: &str, on: bool) -> bool {
+        let k = id(key);
+        let (over, down, hit) = self.press(k, r);
+        let o = self.ease(id((k, "o")), on as u8 as f32, 120.0);
+        let base = self.t.hover.a(0.0).mix(self.t.tint, o);
+        let bg = self.tone(k, over, down, base);
+        self.p.fill(r, 8.0, bg);
+        let c = self.t.ink.mix(self.t.accent, o);
+        self.p.icon(r, glyph, size, c);
+        self.focus_ring(k, r, 8.0);
+        self.tip(k, r, tip, self.t == OVER && r.y > 60.0);
+        hit
+    }
+
+    pub fn toggle(&mut self, key: impl Hash, r: Rect, on: bool) -> bool {
+        let k = id(key);
+        let (over, down, hit) = self.press(k, r);
+        let s = Rect::new(r.right() - 42.0, r.y + (r.h - 24.0) / 2.0, 42.0, 24.0);
+        let v = self.ease(id((k, "v")), on as u8 as f32, 140.0);
+        let off = self.tone(k, over, down, self.t.control);
+        self.p.fill(s, 12.0, off.mix(self.t.accent, v));
+        if v < 1.0 {
+            self.p.stroke(s, 12.0, self.t.soft.a((1.0 - v) * 0.7), 1.5);
+        }
+        let d = self.ease(id((k, "w")), down as u8 as f32, 90.0);
+        let (w, h) = (16.0 + 3.0 * d, 16.0);
+        let x = s.x + 4.0 + (s.w - 8.0 - w) * v;
+        self.p.fill(Rect::new(x, s.y + 4.0, w, h), 8.0, self.t.soft.mix(self.t.on_accent, v));
+        self.focus_ring(k, s, 12.0);
+        hit
+    }
+
+    /// 0〜1 のつまみ。変わったときだけ値を返す。
+    pub fn slider(&mut self, key: impl Hash, r: Rect, v: f32, step: f32) -> Option<f32> {
+        let k = id(key);
+        self.order.push((k, r));
+        let over = self.over(&r);
+        let mut new = None;
+        if over && self.input.pressed {
+            self.active = k;
+            self.focus = k;
+        }
+        if over || self.active == k {
+            self.cursor = Cursor::Hand;
+        }
+        let pad = 8.0;
+        if self.active == k && self.input.down {
+            new = Some(((self.input.at.0 - r.x - pad) / (r.w - pad * 2.0)).clamp(0.0, 1.0));
+        }
+        if over && self.input.wheel != 0.0 {
+            new = Some((v + self.input.wheel * step).clamp(0.0, 1.0));
+            self.input.wheel = 0.0;
+        }
+        if self.focus == k && self.ring {
+            for (c, d) in [(VK_LEFT, -step), (VK_DOWN, -step), (VK_RIGHT, step), (VK_UP, step), (VK_HOME, -1.0), (VK_END, 1.0)] {
+                if self.key(c) {
+                    new = Some((new.unwrap_or(v) + d).clamp(0.0, 1.0));
+                }
+            }
+        }
+        let v = new.unwrap_or(v);
+        let h = self.ease(id((k, "h")), (over || self.active == k) as u8 as f32, 110.0);
+        let y = r.y + r.h / 2.0;
+        let x = r.x + pad + (r.w - pad * 2.0) * v;
+        self.p.fill(Rect::new(r.x + pad, y - 2.0, r.w - pad * 2.0, 4.0), 2.0, self.t.press);
+        self.p.fill(Rect::new(r.x + pad, y - 2.0, x - r.x - pad, 4.0), 2.0, self.t.accent);
+        self.p.circle(x, y, 6.5 + h * 1.5, self.t.accent);
+        if self.focus == k && self.ring {
+            self.p.ring(x, y, 11.0, self.t.focus, 2.0);
+        }
+        new
+    }
+
+    pub fn segmented(&mut self, key: impl Hash, r: Rect, items: &[&str], sel: usize) -> Option<usize> {
+        let k = id(key);
+        self.order.push((k, r));
+        self.p.fill(r, 8.0, self.t.control);
+        let w = (r.w - 4.0) / items.len() as f32;
+        let cell = |i: f32| Rect::new(r.x + 2.0 + w * i, r.y + 2.0, w, r.h - 4.0);
+        let x = self.ease(id((k, "x")), sel as f32, 160.0);
+        let c = cell(x);
+        if !self.t.dark {
+            self.p.shadow(c, 6.0, 3.0, 0.12);
+        }
+        self.p.fill(c, 6.0, if self.t.dark { self.t.press } else { self.t.panel });
+        let mut new = None;
+        for (i, s) in items.iter().enumerate() {
+            let q = cell(i as f32);
+            let over = self.over(&q);
+            if over {
+                self.cursor = Cursor::Hand;
+                if self.input.pressed {
+                    self.active = k;
+                    self.focus = k;
+                    new = Some(i);
+                }
+            }
+            let h = self.ease(id((k, i, "h")), (over || i == sel) as u8 as f32, 110.0);
+            let f = Font::new(13.0).weight(if i == sel { 600 } else { 400 }).center();
+            self.p.text(q.inset(3.0), s, f, self.t.soft.mix(self.t.ink, h));
+        }
+        if self.focus == k && self.ring {
+            if self.key(VK_LEFT) && sel > 0 {
+                new = Some(sel - 1);
+            }
+            if self.key(VK_RIGHT) && sel + 1 < items.len() {
+                new = Some(sel + 1);
+            }
+        }
+        self.focus_ring(k, r, 8.0);
+        new.filter(|n| *n != sel)
+    }
+
+    /// 一覧から 1 つ選ぶ。
+    pub fn choose(&mut self, key: impl Hash, r: Rect, items: &[String], sel: usize) -> Option<usize> {
+        let k = id(key);
+        let (over, down, hit) = self.press(k, r);
+        let open = self.popup.as_ref().is_some_and(|p| p.id == k);
+        let bg = self.tone(k, over || open, down, self.t.control);
+        self.p.fill(r, 8.0, bg);
+        let s = items.get(sel).map_or("", |s| s.as_str());
+        self.p.text(Rect::new(r.x + 12.0, r.y, r.w - 40.0, r.h), s, Font::new(13.5), self.t.ink);
+        self.p.icon(Rect::new(r.right() - 30.0, r.y, 20.0, r.h), glyph::DOWN, 10.0, self.t.soft);
+        self.focus_ring(k, r, 8.0);
+        if hit && !open {
+            self.popup = Some(Popup { id: k, at: r, items: items.to_vec(), selected: sel, cursor: sel, fresh: true });
+            self.preset(id((k, "pop")), 0.0);
+        }
+        self.popup_result.filter(|p| p.0 == k).map(|p| p.1).filter(|n| *n != sel)
+    }
+
+    /// 1 行の入力欄。(変わった, 確定した, 変換候補を出す場所)
+    pub fn field(&mut self, key: impl Hash, r: Rect, e: &mut Edit) -> (bool, bool, Option<(f32, f32)>) {
+        let k = id(key);
+        self.order.push((k, r));
+        let over = self.over(&r);
+        let f = Font::new(14.0);
+        let inner = Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h);
+        let width = |ui: &Ui, e: &Edit, n: usize| ui.p.measure(&e.text[..n].iter().collect::<String>(), f, 4000.0).0;
+        if over {
+            self.cursor = Cursor::Text;
+        }
+        let had = self.focus == k;
+        if (over && self.input.pressed) || (self.active == k && self.input.down) {
+            let x = self.input.at.0 - inner.x + e.scroll;
+            let mut n = 0;
+            while n < e.text.len() && (width(self, e, n) + width(self, e, n + 1)) / 2.0 < x {
+                n += 1;
+            }
+            e.go(n, !self.input.pressed);
+            if self.input.pressed {
+                self.active = k;
+                self.focus = k;
+            }
+            if self.input.double {
+                e.from = 0;
+                e.at = e.text.len();
+            }
+        }
+        let on = self.focus == k;
+        let (mut changed, mut done) = (false, had && !on);
+        if on {
+            for q in std::mem::take(&mut self.input.keys) {
+                let shift = q.mods & 4 != 0;
+                match (q.code, q.mods & 3) {
+                    (VK_LEFT, 0) => e.go(if !shift && e.at != e.from { e.range().0 } else { e.at.saturating_sub(1) }, shift),
+                    (VK_RIGHT, 0) => e.go(if !shift && e.at != e.from { e.range().1 } else { e.at + 1 }, shift),
+                    (VK_HOME, 0) => e.go(0, shift),
+                    (VK_END, 0) => e.go(e.text.len(), shift),
+                    (0x08, 0) | (0x2e, 0) => {
+                        if e.at == e.from {
+                            e.at = if q.code == 8 { e.at.saturating_sub(1) } else { (e.at + 1).min(e.text.len()) };
+                        }
+                        changed |= e.at != e.from;
+                        e.insert("");
+                    }
+                    (0x41, 1) => {
+                        e.from = 0;
+                        e.at = e.text.len();
+                    }
+                    (VK_RETURN, 0) => done = true,
+                    _ => self.input.keys.push(q),
+                }
+            }
+            if !self.input.text.is_empty() {
+                let t = std::mem::take(&mut self.input.text);
+                e.insert(&t);
+                changed = true;
+            }
+        }
+        let x = width(self, e, e.at);
+        e.scroll = e.scroll.min(x).max(x - inner.w + 2.0).max(0.0);
+        self.p.fill(r, 8.0, self.t.control);
+        if on {
+            self.p.stroke(r, 8.0, self.t.accent, 2.0);
+        }
+        self.p.push_clip(Rect::new(inner.x - 2.0, r.y, inner.w + 4.0, r.h));
+        let (a, b) = e.range();
+        if on && a != b {
+            let (xa, xb) = (width(self, e, a), width(self, e, b));
+            self.p.fill(Rect::new(inner.x + xa - e.scroll, r.y + 8.0, xb - xa, r.h - 16.0), 2.0, self.t.accent.a(0.3));
+        }
+        self.p.text(Rect::new(inner.x - e.scroll, r.y, 4000.0, r.h), &e.string(), f, self.t.ink);
+        if on {
+            let half = (self.now / 530.0) as u64;
+            if half % 2 == 0 {
+                self.p.fill(Rect::new(inner.x + x - e.scroll, r.y + 9.0, 1.5, r.h - 18.0), 0.0, self.t.ink);
+            }
+            let n = (half + 1) as f64 * 530.0;
+            self.again = Some(self.again.map_or(n, |a: f64| a.min(n)));
+        }
+        self.p.pop_clip();
+        (changed, done, on.then_some((inner.x + x - e.scroll, r.y + 9.0)))
+    }
+
+    fn popup_rect(&self, p: &Popup) -> Rect {
+        let (w, h) = self.p.dips();
+        let height = (p.items.len() as f32 * 34.0 + 8.0).min(h - 16.0);
+        let mut y = p.at.bottom() + 4.0;
+        if y + height > h - 8.0 {
+            y = (p.at.y - height - 4.0).max(8.0);
+        }
+        Rect::new(p.at.x.min(w - p.at.w - 8.0), y, p.at.w, height)
+    }
+
+    fn popup_input(&mut self) {
+        let Some(mut p) = self.popup.take() else { return };
+        let r = self.popup_rect(&p);
+        let at = self.input.at;
+        let mut done = None;
+        if r.contains(at.0, at.1) {
+            let i = ((at.1 - r.y - 4.0) / 34.0).floor();
+            if i >= 0.0 && (i as usize) < p.items.len() {
+                p.cursor = i as usize;
+                if self.input.released && !p.fresh {
+                    done = Some(Some(p.cursor));
+                }
+            }
+        } else if self.input.pressed {
+            done = Some(None);
+        }
+        let n = p.items.len();
+        for k in std::mem::take(&mut self.input.keys) {
+            match k.code {
+                VK_UP => p.cursor = (p.cursor + n - 1) % n,
+                VK_DOWN => p.cursor = (p.cursor + 1) % n,
+                VK_HOME => p.cursor = 0,
+                VK_END => p.cursor = n - 1,
+                VK_RETURN | VK_SPACE => done = Some(Some(p.cursor)),
+                VK_ESCAPE | VK_TAB => done = Some(None),
+                _ => {}
+            }
+        }
+        p.fresh = false;
+        self.input.pressed = false;
+        self.input.released = false;
+        self.input.wheel = 0.0;
+        match done {
+            Some(Some(i)) => self.popup_result = Some((p.id, i)),
+            Some(None) => {}
+            None => self.popup = Some(p),
+        }
+    }
+
+    fn draw_popup(&mut self) {
+        let Some(p) = self.popup.take() else { return };
+        let r = self.popup_rect(&p);
+        let a = self.ease(id((p.id, "pop")), 1.0, 90.0);
+        self.p.push_fade(a);
+        self.p.shadow(r, 10.0, 16.0, 0.28);
+        self.p.fill(r, 10.0, self.t.panel);
+        self.p.stroke(r, 10.0, self.t.line, 1.0);
+        for (i, s) in p.items.iter().enumerate() {
+            let q = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 34.0, r.w - 8.0, 34.0);
+            if i == p.cursor {
+                self.p.fill(q, 6.0, self.t.control);
+            }
+            self.p.text(Rect::new(q.x + 10.0, q.y, q.w - 40.0, q.h), s, Font::new(13.5), self.t.ink);
+            if i == p.selected {
+                self.p.icon(Rect::new(q.right() - 28.0, q.y, 20.0, q.h), glyph::CHECK, 12.0, self.t.accent);
+            }
+        }
+        self.p.pop_fade(a);
+        self.popup = Some(p);
+    }
+}

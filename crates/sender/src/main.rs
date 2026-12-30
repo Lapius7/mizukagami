@@ -104,6 +104,7 @@ fn main() {
     if let Some(v) = &mut video {
         let turn = num("--rotate", 0.0);
         let stall = num("--stall", 0.0);
+        let corrupt = num("--corrupt", 0.0) as u64;
         let mut which = 0;
         let mut k = 0;
         v.config(&clips[0], 0).unwrap();
@@ -125,7 +126,15 @@ fn main() {
             }
             let f = &clips[w].frames[k % clips[w].frames.len()];
             k += 1;
-            if v.frame(f, t + CLOCK_SHIFT).is_err() {
+            // 壊れた映像を模す。100 コマに `--corrupt` 回、本文の途中を書き換える
+            let mut bad = f.clone();
+            if (i * 37 % 100) < corrupt && i > 30 {
+                let n = bad.0.len();
+                for j in 0..8 {
+                    bad.0[(n / 3 + j * 97) % n] ^= 0x5a;
+                }
+            }
+            if v.frame(&bad, t + CLOCK_SHIFT).is_err() {
                 println!("video closed at {sent}");
                 break;
             }

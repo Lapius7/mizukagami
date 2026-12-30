@@ -182,20 +182,18 @@ impl Stage {
             let frames = scene.frames();
             let (w, h) = (scene.size.0 as f32, scene.size.1 as f32);
             let layers = scene.layers(&frames, (w, h), |to| anim.step(to, scene.size, scene.animate && !scene.live));
-            let t0 = now_ns();
             let rtv = chain.target(gpu, scene.size)?;
             comp.draw(gpu, &rtv, w, h, scene.back, &layers);
             drop(rtv);
-            let t1 = now_ns();
             let r = unsafe { chain.chain.Present(smooth as u32, DXGI_PRESENT(0)) };
             if r.is_err() {
                 return Err(r.into());
             }
             let now = now_ns();
-            if now - t0 > 8_000_000 {
-                log(format!("SLOW draw {:.1} present {:.1}", (t1 - t0) as f64 / 1e6, (now - t1) as f64 / 1e6));
-            }
             for i in 0..2 {
+                // 場所を入れ替えたら数え直す。映していなかった間はコマ落ちに含めない
+                let here = scene.sources[i].as_ref().map(|s| s.0.id);
+                shown[i] = shown[i].filter(|l| Some(l.0) == here);
                 let (Some(f), Some((s, _))) = (&frames[i], &scene.sources[i]) else { continue };
                 let last = shown[i].filter(|l| l.0 == s.id).map(|l| l.1);
                 if last != Some(f.at.seq) {
