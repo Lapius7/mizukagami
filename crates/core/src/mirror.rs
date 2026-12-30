@@ -145,6 +145,32 @@ fn config_h265(h: &Header, rec: &[u8]) -> Option<VideoConfig> {
     Some(VideoConfig { codec: Codec::H265, params, record, info, source: h.source, orientation: h.orientation })
 }
 
+/// エンコーダーが出した H.264 のパラメーターセットから設定を作る。
+pub fn h264_from_params(sps: &[u8], pps: &[u8]) -> Option<VideoConfig> {
+    let mut p = vec![1, *sps.get(1)?, *sps.get(2)?, *sps.get(3)?, 0xff, 0xe1];
+    for (i, n) in [sps, pps].into_iter().enumerate() {
+        if i == 1 {
+            p.push(1);
+        }
+        p.extend_from_slice(&(n.len() as u16).to_be_bytes());
+        p.extend_from_slice(n);
+    }
+    let h = Header { len: p.len(), kind: 1, orientation: 0, option: 0, ntp: 0, source: (0.0, 0.0) };
+    config_h264(&h, &p)
+}
+
+impl VideoPacket {
+    /// MP4 に入れる形(長さ + NAL)。
+    pub fn sample(&self) -> Vec<u8> {
+        let mut d = self.data.clone();
+        for (at, len) in &self.nals {
+            let at = *at as usize;
+            d[at - 4..at].copy_from_slice(&len.to_be_bytes());
+        }
+        d
+    }
+}
+
 /// 復号済みの本文(長さ + NAL の並び)を検査し、その場で Annex B に直す。
 /// 長さが合わない、禁止ビットが立っているなど、壊れていれば `None`。
 pub fn to_annexb(codec: Codec, mut data: Vec<u8>, remote_ns: u64, recv_ns: u64) -> Option<VideoPacket> {

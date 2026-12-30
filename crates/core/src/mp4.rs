@@ -55,6 +55,8 @@ pub struct Writer<W: Write + Seek> {
     head: u64,
     seq: u32,
     tracks: Vec<Track>,
+    /// この時刻(ミリ秒)より前は、復号には使うが再生しない。
+    pub skip_ms: u32,
 }
 
 fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -77,7 +79,7 @@ impl<W: Write + Seek> Writer<W> {
         // 終了時に、ここから moov の手前までを 1 つの mdat に書き換える
         w.write_all(&bx(b"free", &[0; 8]))?;
         let tracks = media.into_iter().map(|media| Track { media, done: vec![], part: vec![] }).collect();
-        let mut s = Writer { w, pos: head + 16, head, seq: 0, tracks };
+        let mut s = Writer { w, pos: head + 16, head, seq: 0, tracks, skip_ms: 0 };
         let moov = s.moov(false);
         s.put(&moov)?;
         Ok(s)
@@ -171,7 +173,7 @@ impl<W: Write + Seek> Writer<W> {
         let start = |t: &Track| t.done.first().map_or(0, |s| s.dts);
         let end = |t: &Track| t.done.last().map_or(0, |s| s.dts + t.default_duration());
         let to_ms = |v: u64, scale: u32| (v as u128 * MOVIE_SCALE as u128 / scale as u128) as u32;
-        let total = self.tracks.iter().map(|t| to_ms(end(t), t.scale())).max().unwrap_or(0);
+        let total = self.tracks.iter().map(|t| to_ms(end(t), t.scale())).max().unwrap_or(0).saturating_sub(self.skip_ms);
         let mut b = full(
             b"mvhd",
             0,
@@ -189,13 +191,19 @@ impl<W: Write + Seek> Writer<W> {
                 b"tkhd",
                 0,
                 3,
-                &[be32([0, 0, id, 0, to_ms(e, t.scale()), 0, 0, 0, vol]), be32(MATRIX), be32([w << 16, h << 16])].concat(),
+                &[be32([0, 0, id, 0, to_ms(e, t.scale()).saturating_sub(self.skip_ms), 0, 0, 0, vol]), be32(MATRIX), be32([w << 16, h << 16])].concat(),
             );
             let mut trak = tkhd;
-            if complete && s > 0 && !t.done.is_empty() {
-                let wait = to_ms(s, t.scale());
-                let elst = full(b"elst", 0, 0, &be32([2, wait, u32::MAX, 0x10000, to_ms(e - s, t.scale()), 0, 0x10000]));
-                trak.extend(bx(b"edts", &elst));
+            let skip = self.skip_ms as u64 * t.scale() as u64 / MOVIE_SCALE as u64;
+            if complete && (s > 0 || skip > 0) && !t.done.is_empty() {
+                let (wait, from) = (to_ms(s.saturating_sub(skip), t.scale()), skip.saturating_sub(s));
+                let play = to_ms(e.saturating_sub(s.max(skip)), t.scale());
+                let mut rows = vec![];
+                if wait > 0 {
+                    rows.extend([wait, u32::MAX, 0x10000]);
+                }
+                rows.extend([play, from as u32, 0x10000]);
+                trak.extend(bx(b"edts", &full(b"elst", 0, 0, &[be32([rows.len() as u32 / 3]), be32(rows)].concat())));
             }
             let mdhd = full(b"mdhd", 1, 0, &[&[0u8; 16][..], &t.scale().to_be_bytes(), &(e - s).to_be_bytes(), &[0x55, 0xc4, 0, 0]].concat());
             let hdlr = full(b"hdlr", 0, 0, &[&[0u8; 4], handler, &[0u8; 13]].concat());
@@ -290,6 +298,54 @@ fn entry(m: &Media) -> Vec<u8> {
             let es = d(3, &[&[0, 0, 0][..], &d(4, &conf), &d(6, &[2])].concat());
             b.extend(full(b"esds", 0, 0, &es));
             bx(b"mp4a", &b)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitstream::split_annexb;
+    use crate::mirror::h264_from_params;
+    use std::io::Cursor;
+
+    fn sample(d: &[u8]) -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = vec![];
+        for n in split_annexb(d).into_iter().filter(|n| matches!(n[0] & 0x1f, 1 | 5)) {
+            // 先頭のマクロブロックが 0 なら、新しいフレーム
+            if n[1] & 0x80 != 0 {
+                v.push(vec![]);
+            }
+            v.last_mut().unwrap().extend([&(n.len() as u32).to_be_bytes()[..], n].concat());
+        }
+        v
+    }
+
+    fn build(skip: u32, finish: bool) -> Vec<u8> {
+        let d = include_bytes!("../../sender/tests/t180.h264");
+        let n = split_annexb(d);
+        let (sps, pps) = (n.iter().find(|n| n[0] & 31 == 7).unwrap(), n.iter().find(|n| n[0] & 31 == 8).unwrap());
+        let c = h264_from_params(sps, pps).unwrap();
+        let mut w = Writer::new(Cursor::new(vec![]), vec![Media::from(&c)]).unwrap();
+        w.skip_ms = skip;
+        for (i, s) in (0..3).flat_map(|_| sample(d)).enumerate() {
+            w.push(0, i as u64 * 1500, s[4] & 31 == 5, s).unwrap();
+        }
+        if finish { w.finish().unwrap().into_inner() } else { w.w.into_inner() }
+    }
+
+    #[test]
+    fn files_are_structured() {
+        let find = |d: &[u8], k: &[u8]| d.windows(4).filter(|w| *w == k).count();
+        let a = build(0, true);
+        assert_eq!((find(&a, b"stss"), find(&a, b"moof") > 0), (1, true));
+        // 終わる前の状態でも、断片として読める
+        let b = build(0, false);
+        assert_eq!((find(&b, b"free"), find(&b, b"mvex")), (1, 1));
+        if let Ok(o) = std::env::var("MP4_OUT") {
+            std::fs::write(format!("{o}/full.mp4"), a).unwrap();
+            std::fs::write(format!("{o}/cut.mp4"), b).unwrap();
+            std::fs::write(format!("{o}/skip.mp4"), build(1500, true)).unwrap();
         }
     }
 }

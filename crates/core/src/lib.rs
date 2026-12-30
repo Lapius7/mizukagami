@@ -21,4 +21,5 @@ pub mod pairing;
 pub mod resample;
 pub mod rtsp;
 pub mod server;
+pub mod settings;
 pub mod srp;

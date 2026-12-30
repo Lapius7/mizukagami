@@ -1,5 +1,6 @@
 //! 映像を出す窓の描画スレッド。新しいフレームか配置の変更があったときだけ描く。
 
+use crate::decode::Frame;
 use crate::gfx::{Backdrop, Compositor, Gpu, Layer};
 use crate::source::Source;
 use crate::util::{log, Event};
@@ -26,6 +27,46 @@ pub struct Scene {
     /// 画面の書き換えに合わせて順に出す(遅れるが追い越しが減る)。
     pub smooth: bool,
     pub animate: bool,
+    /// ワイプを動かしている間は、指の位置にそのまま付いていく。
+    pub live: bool,
+}
+
+pub type Frames = [Option<Arc<Frame>>; 2];
+
+impl Scene {
+    pub fn frames(&self) -> Frames {
+        self.sources.each_ref().map(|s| s.as_ref().and_then(|s| s.0.latest.lock().unwrap().clone()))
+    }
+    /// 各映像の、切り抜きと回転を済ませた大きさ。
+    pub fn sizes(&self, frames: &Frames) -> [Option<(f32, f32)>; 2] {
+        std::array::from_fn(|i| {
+            let (f, (_, v)) = (frames[i].as_ref()?, self.sources[i].as_ref()?);
+            Some(v.size(f.info.width as f32, f.info.height as f32))
+        })
+    }
+    /// 重ねる順に並べる。`motion` は、置き場所に動きを付ける。
+    pub fn layers<'a>(
+        &self,
+        frames: &'a Frames,
+        (w, h): (f32, f32),
+        motion: impl FnOnce([Option<Rect>; 2]) -> [Option<(Rect, f32)>; 2],
+    ) -> Vec<Layer<'a>> {
+        let [a, b] = self.sizes(frames);
+        let (a, b) = compose(w, h, self.arrange, a, b, &self.wipe);
+        let rects = motion([a, b]);
+        let mut v = vec![];
+        for i in 0..2 {
+            if let (Some(f), Some((rect, alpha)), Some((_, view))) = (&frames[i], rects[i], &self.sources[i]) {
+                let small = i == 1 && self.arrange == Arrange::Wipe && frames[0].is_some();
+                v.push(Layer { frame: f, view: *view, rect, radius: if small { wipe_radius(&rect) } else { 0.0 }, alpha, edge: None });
+            }
+        }
+        v
+    }
+}
+
+pub fn wipe_radius(r: &Rect) -> f32 {
+    (r.w.min(r.h) * 0.045).clamp(4.0, 18.0)
 }
 
 impl std::fmt::Debug for Source {
@@ -138,22 +179,9 @@ impl Stage {
             }
             let scene = self.scene.lock().unwrap().clone();
             // 待った後で取るので、いちばん新しいフレームになる
-            let frames = scene.sources.each_ref().map(|s| s.as_ref().and_then(|s| s.0.latest.lock().unwrap().clone()));
-            let size = |i: usize| {
-                let (f, (_, v)) = (frames[i].as_ref()?, scene.sources[i].as_ref()?);
-                Some(v.size(f.info.width as f32, f.info.height as f32))
-            };
+            let frames = scene.frames();
             let (w, h) = (scene.size.0 as f32, scene.size.1 as f32);
-            let (a, b) = compose(w, h, scene.arrange, size(0), size(1), &scene.wipe);
-            let rects = anim.step([a, b], scene.size, scene.animate);
-            let mut layers = vec![];
-            for i in 0..2 {
-                if let (Some(f), Some((r, alpha)), Some((_, v))) = (&frames[i], rects[i], &scene.sources[i]) {
-                    let small = i == 1 && scene.arrange == Arrange::Wipe && frames[0].is_some();
-                    let radius = if small { (r.w.min(r.h) * 0.045).clamp(4.0, 18.0) } else { 0.0 };
-                    layers.push(Layer { frame: f, view: *v, rect: r, radius, alpha, edge: None });
-                }
-            }
+            let layers = scene.layers(&frames, (w, h), |to| anim.step(to, scene.size, scene.animate && !scene.live));
             let t0 = now_ns();
             let rtv = chain.target(gpu, scene.size)?;
             comp.draw(gpu, &rtv, w, h, scene.back, &layers);

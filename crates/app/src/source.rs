@@ -1,7 +1,9 @@
 //! 送信元 1 台分の状態。映像の待ち行列と復号スレッドを持ち、ほかの送信元とは何も共有しない。
 
+use crate::audio::Voice;
 use crate::decode::{Decoder, Frame, Stamp};
 use crate::gfx::Gpu;
+use crate::record::{sound_time, Mix, Raw, Tape};
 use crate::util::{log, Event};
 use receiver_core::clock::now_ns;
 use receiver_core::mirror::{VideoConfig, VideoPacket};
@@ -18,8 +20,17 @@ const MAX_QUEUE_BYTES: usize = 48 << 20;
 
 enum Item {
     Config(Arc<VideoConfig>),
-    Packet(VideoPacket),
+    Packet(Arc<VideoPacket>),
 }
+
+/// 直近のキーフレームからのパケット。再圧縮しない録画を、途中から始めるために持つ。
+#[derive(Default)]
+struct Gop {
+    list: Vec<Arc<VideoPacket>>,
+    bytes: usize,
+}
+
+const MAX_GOP: usize = 24 << 20;
 
 #[derive(Default)]
 struct Queue {
@@ -72,11 +83,18 @@ pub struct Source {
     pub active: AtomicBool,
     pub closed: Mutex<Option<Closed>>,
     pub clock: Mutex<Option<Arc<Clock>>>,
+    pub voice: Arc<Voice>,
+    gop: Mutex<Gop>,
+    pub keep_gop: AtomicBool,
+    raw: Mutex<Option<Arc<Raw>>>,
+    mix: Mutex<Option<Arc<Mutex<Mix>>>>,
+    /// つながった時刻。
+    pub since: u64,
     wake: Arc<Event>,
 }
 
 impl Source {
-    pub fn new(id: SourceId, device: DeviceInfo, gpu: Arc<Gpu>, wake: Arc<Event>) -> Arc<Source> {
+    pub fn new(id: SourceId, device: DeviceInfo, gpu: Arc<Gpu>, output: &str, wake: Arc<Event>) -> Arc<Source> {
         let s = Arc::new(Source {
             id,
             device,
@@ -91,6 +109,12 @@ impl Source {
             active: AtomicBool::new(true),
             closed: Mutex::default(),
             clock: Mutex::default(),
+            voice: Voice::new(output),
+            gop: Mutex::default(),
+            keep_gop: AtomicBool::new(false),
+            raw: Mutex::default(),
+            mix: Mutex::default(),
+            since: now_ns(),
             wake,
         });
         let s2 = s.clone();
@@ -203,6 +227,34 @@ impl Source {
         }
     }
 
+    pub fn set_delay(&self, ms: u32) {
+        self.delay_ms.store(ms, Relaxed);
+        self.voice.delay_ms.store(ms, Relaxed);
+        self.ready.notify_all();
+    }
+
+    fn local(&self, p: &VideoPacket) -> u64 {
+        let c = self.clock.lock().unwrap().clone();
+        c.and_then(|c| c.to_local(p.remote_ns)).unwrap_or(p.recv_ns)
+    }
+
+    /// 受け取ったままの録画を始める。キーフレームが手元になければ、次に届くのを待つ。
+    pub fn record_raw(&self, path: std::path::PathBuf) -> Arc<Raw> {
+        // 受信スレッドと入れ違いにならないよう、両方を押さえてから差し込む
+        let g = self.gop.lock().unwrap();
+        let mut head: Vec<Tape> = self.config.lock().unwrap().iter().cloned().map(Tape::Config).collect();
+        head.extend(g.list.iter().map(|p| Tape::Video(p.clone(), self.local(p))));
+        let r = Arc::new(Raw::start(path, head));
+        *self.raw.lock().unwrap() = Some(r.clone());
+        r
+    }
+    pub fn record_mix(&self, m: Option<Arc<Mutex<Mix>>>) {
+        *self.mix.lock().unwrap() = m;
+    }
+    pub fn stop_raw(&self) {
+        *self.raw.lock().unwrap() = None;
+    }
+
     pub fn queued(&self) -> usize {
         self.queue.lock().unwrap().items.len()
     }
@@ -214,12 +266,37 @@ pub struct Port(pub Arc<Source>);
 impl Sink for Port {
     fn video_config(&self, cfg: Arc<VideoConfig>) {
         log(format!("config: {} {}x{} full={} matrix={}", cfg.codec.name(), cfg.info.width, cfg.info.height, cfg.info.full_range, cfg.info.matrix));
-        *self.0.config.lock().unwrap() = Some(cfg.clone());
+        {
+            let mut g = self.0.gop.lock().unwrap();
+            *g = Gop::default();
+            *self.0.config.lock().unwrap() = Some(cfg.clone());
+            if let Some(r) = &*self.0.raw.lock().unwrap() {
+                r.push(Tape::Config(cfg.clone()));
+            }
+        }
         self.0.push(Item::Config(cfg));
+        self.0.wake.set();
     }
     fn video_packet(&self, pkt: VideoPacket) {
         self.0.stats.received.fetch_add(1, Relaxed);
         self.0.stats.bytes.fetch_add(pkt.data.len() as u64, Relaxed);
+        let pkt = Arc::new(pkt);
+        {
+            let mut g = self.0.gop.lock().unwrap();
+            if pkt.key {
+                *g = Gop::default();
+            }
+            if self.0.keep_gop.load(Relaxed) && (pkt.key || !g.list.is_empty()) {
+                g.bytes += pkt.data.len();
+                g.list.push(pkt.clone());
+                if g.bytes > MAX_GOP {
+                    *g = Gop::default();
+                }
+            }
+            if let Some(r) = &*self.0.raw.lock().unwrap() {
+                r.push(Tape::Video(pkt.clone(), self.0.local(&pkt)));
+            }
+        }
         self.0.push(Item::Packet(pkt));
     }
     fn video_active(&self, on: bool) {
@@ -230,18 +307,40 @@ impl Sink for Port {
     fn video_corrupt(&self) {
         self.0.stats.failed.fetch_add(1, Relaxed);
     }
-    fn audio_start(&self, _: AudioFormat) {}
-    fn audio_pcm(&self, _: &[f32], _: Option<u64>) {}
-    fn audio_stop(&self) {}
+    fn audio_start(&self, f: AudioFormat) {
+        log(format!("audio: {f:?}"));
+        self.0.voice.start();
+    }
+    fn audio_pcm(&self, pcm: &[f32], ts: Option<u64>) {
+        let v = &self.0.voice;
+        v.feed(pcm);
+        if let Some(r) = &*self.0.raw.lock().unwrap() {
+            r.push(Tape::Audio(pcm.to_vec(), ts.unwrap_or_else(now_ns)));
+        }
+        if let Some(m) = &*self.0.mix.lock().unwrap() {
+            m.lock().unwrap().add(self.0.id, pcm, sound_time(v), v.gain());
+        }
+    }
+    fn audio_flush(&self) {
+        self.0.voice.flush();
+    }
+    fn audio_stop(&self) {
+        self.0.voice.stop();
+    }
     fn audio_lost(&self) {
         self.0.stats.audio_lost.fetch_add(1, Relaxed);
     }
-    fn sender_volume(&self, _: f32) {}
+    fn sender_volume(&self, db: f32) {
+        self.0.voice.set_sender_db(db);
+    }
     fn clock(&self, clock: Arc<Clock>) {
         *self.0.clock.lock().unwrap() = Some(clock);
     }
     fn closed(&self, why: Closed) {
         log(format!("source closed: {why:?}"));
+        self.0.voice.stop();
+        *self.0.raw.lock().unwrap() = None;
+        *self.0.mix.lock().unwrap() = None;
         *self.0.closed.lock().unwrap() = Some(why);
         self.0.queue.lock().unwrap().stop = true;
         self.0.ready.notify_all();

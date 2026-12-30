@@ -2,9 +2,15 @@
 #![cfg_attr(not(windows), allow(unused))]
 
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 mod decode;
 #[cfg(windows)]
 mod gfx;
+#[cfg(windows)]
+mod record;
+#[cfg(windows)]
+mod shot;
 #[cfg(windows)]
 mod source;
 #[cfg(windows)]
@@ -18,6 +24,8 @@ mod util;
 pub enum Role {
     /// 復号、表示、音声。ほかの重い処理があっても遅らせない。
     Media,
+    /// 録画の書き込みなど。映像より後回しでよい。
+    Work,
 }
 
 #[cfg(windows)]

@@ -26,7 +26,7 @@ impl Host for Desk {
     }
     fn trust(&self, _: [u8; 32], _: &DeviceInfo) {}
     fn open_source(&self, id: SourceId, d: &DeviceInfo) -> Option<Arc<dyn Sink>> {
-        let s = Source::new(id, d.clone(), self.gpu.clone(), self.wake.clone());
+        let s = Source::new(id, d.clone(), self.gpu.clone(), crate::audio::SILENT, self.wake.clone());
         self.list.lock().unwrap().push(s.clone());
         Some(Arc::new(Port(s)))
     }
@@ -61,7 +61,7 @@ pub fn main() {
         let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("thin"), w!("thin"), WS_POPUP, 20000, 20000, size.0 as i32, size.1 as i32, None, None, Some(inst.into()), None).unwrap();
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let wake = Arc::new(Event::new());
-        let scene = Scene { size, arrange: Default::default(), wipe: Default::default(), back: Backdrop::Black, sources: [None, None], smooth: get("--smooth").is_some(), animate: false };
+        let scene = Scene { size, arrange: Default::default(), wipe: Default::default(), back: Backdrop::Black, sources: [None, None], smooth: get("--smooth").is_some(), animate: false, live: false };
         let stage = Stage::start(gpu.clone(), h, scene, wake.clone());
         let id = Identity::from_seed(&[3; 32]);
         let p = Profile { name: "thin".into(), device_id: [2, 0, 0, 0, 0, 9], pi: "x".into(), public_key: id.public(), pin: false, hevc: true, width: 1920, height: 1080, fps: 60 };
