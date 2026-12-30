@@ -11,6 +11,7 @@ pub mod brand;
 pub mod clock;
 pub mod crypto;
 pub mod fairplay;
+pub mod layout;
 pub mod mdns;
 pub mod mirror;
 pub mod mp4;

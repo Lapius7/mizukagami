@@ -1,1 +1,143 @@
-fn main(){}
+//! 試験用の送信。端末の代わりに 127.0.0.1 の受信側へ流す。
+//! 例: test-sender --port 7100 --video a.h264 --audio a.lp --seconds 20
+
+use receiver_core::clock::now_ns;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use test_sender::*;
+
+fn until(t: u64) {
+    let now = now_ns();
+    if t > now {
+        std::thread::sleep(Duration::from_nanos(t - now));
+    }
+}
+
+/// 窓のない試験用プロセスが、省電力の制限で遅れないようにする。
+#[cfg(windows)]
+fn keep_running() {
+    #[repr(C)]
+    struct State(u32, u32, u32);
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessInformation(p: isize, class: i32, data: *const State, size: u32) -> i32;
+        fn SetPriorityClass(p: isize, class: u32) -> i32;
+    }
+    // ProcessPowerThrottling = 4、HIGH_PRIORITY_CLASS = 0x80
+    unsafe {
+        SetProcessInformation(GetCurrentProcess(), 4, &State(1, 5, 0), 12);
+        SetPriorityClass(GetCurrentProcess(), 0x80);
+    }
+}
+#[cfg(not(windows))]
+fn keep_running() {}
+
+fn main() {
+    keep_running();
+    let a: Vec<String> = std::env::args().collect();
+    let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let num = |k: &str, d: f64| get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let n = num("--id", 1.0) as u8;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), num("--port", 7000.0) as u16);
+    let (fps, secs) = (num("--fps", 60.0), num("--seconds", 20.0));
+    let clips: Vec<Clip> = get("--video").iter().flat_map(|v| v.split(',').map(|p| Clip::load(p).unwrap()).collect::<Vec<_>>()).collect();
+    let name = get("--name").unwrap_or(format!("Test {n}"));
+    let mut c = Client::connect(addr, [n; 32], &format!("02:00:00:00:00:{n:02X}"), &name).expect("connect");
+    let pin = get("--pin");
+    let pin_file = get("--pin-file");
+    c.open(
+        &mut || {
+            // PIN は引数か、受信側が書いたファイルから読む
+            pin.clone().or_else(|| {
+                (0..100).find_map(|_| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    std::fs::read_to_string(pin_file.as_ref()?).ok().filter(|s| s.len() == 4)
+                })
+            })
+        },
+        num("--fairplay", 3.0) as u8,
+    )
+    .expect("open");
+    let mut audio = get("--audio").map(|p| (c.audio(8, 480).unwrap(), units(&std::fs::read(p).unwrap())));
+    let mut video = (!clips.is_empty()).then(|| c.video().unwrap());
+    c.record().unwrap();
+    let c = Arc::new(Mutex::new(c));
+    let start = now_ns() + 50_000_000;
+    let end = start + (secs * 1e9) as u64;
+    let at = std::thread::spawn({
+        let (loss, jitter) = (num("--loss", 0.0), num("--jitter", 0.0));
+        move || {
+            let Some((a, u)) = &mut audio else { return };
+            a.answer_resends();
+            let mut seed = 1u32;
+            for i in 0u64.. {
+                let t = start + i * 480 * 1_000_000_000 / 44100;
+                if t > end {
+                    break;
+                }
+                until(t);
+                if i % 92 == 0 {
+                    let _ = a.sync(t + CLOCK_SHIFT);
+                }
+                let p = a.make(&u[i as usize % u.len()]);
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if (seed >> 8) as f64 / 16777216.0 * 100.0 >= loss {
+                    let _ = a.send(&p);
+                }
+                if jitter > 0.0 && i % 50 == 0 {
+                    std::thread::sleep(Duration::from_secs_f64(jitter / 1000.0));
+                }
+            }
+        }
+    });
+    let fb = c.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if fb.lock().unwrap().feedback().is_err() {
+            break;
+        }
+    });
+    let mut late = 0u64;
+    let mut sent = 0u64;
+    if let Some(v) = &mut video {
+        let turn = num("--rotate", 0.0);
+        let stall = num("--stall", 0.0);
+        let mut which = 0;
+        let mut k = 0;
+        v.config(&clips[0], 0).unwrap();
+        for i in 0u64.. {
+            let t = start + (i as f64 * 1e9 / fps) as u64;
+            if t > end {
+                break;
+            }
+            until(t);
+            late += (now_ns() > t + 4_000_000) as u64;
+            // 通信のつまりを模す
+            if stall > 0.0 && i % 300 == 299 {
+                std::thread::sleep(Duration::from_secs_f64(stall / 1000.0));
+            }
+            let w = if turn > 0.0 { (i as f64 / fps / turn) as usize % clips.len() } else { 0 };
+            if w != which {
+                (which, k) = (w, 0);
+                v.config(&clips[w], 0).unwrap();
+            }
+            let f = &clips[w].frames[k % clips[w].frames.len()];
+            k += 1;
+            if v.frame(f, t + CLOCK_SHIFT).is_err() {
+                println!("video closed at {sent}");
+                break;
+            }
+            sent += 1;
+        }
+    } else {
+        until(end);
+    }
+    let _ = at.join();
+    println!("sent {sent} late {late} mbps {:.1}", video.as_ref().map_or(0.0, |v| v.bytes as f64 * 8.0 / secs / 1e6));
+    if get("--drop").is_some() {
+        std::process::exit(0);
+    }
+    let _ = c.lock().unwrap().teardown(&[]);
+}

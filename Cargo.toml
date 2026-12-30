@@ -18,3 +18,10 @@ strip = true
 
 [profile.dev]
 opt-level = 1
+
+# 手元での確認用。最適化はするが、LTO を省いて早く終わらせる
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
