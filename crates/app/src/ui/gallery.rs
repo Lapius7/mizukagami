@@ -344,6 +344,8 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     go("deck-in-narrow", (390.0, 844.0), 1.0, LIGHT, with(true, &|m| { one(m); own(m); }), none());
     go("live-frameless", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.frameless = true; m.topmost = true; }), hover(500.0, 200.0));
     go("live-bar-en", (820.0, 380.0), 1.25, LIGHT, with(false, &|m| { two(m); m.stats = true; m.stats_corner = Corner::BottomRight; }), hover(400.0, 100.0));
+    go("two-stats", (1280.0, 620.0), 1.0, LIGHT, with(true, &|m| { two(m); m.stats = true; m.stats_corner = Corner::TopRight; }), none());
+    go("mini-stats", (320.0, 180.0), 1.0, LIGHT, with(true, &|m| { two(m); m.stats = true; }), none());
     go("live-bar-all", (1280.0, 620.0), 1.0, LIGHT, with(true, &|m| { two(m); m.bar = Item::ALL.to_vec(); }), hover(400.0, 100.0));
 }
 

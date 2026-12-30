@@ -929,7 +929,6 @@ impl Overlay {
     fn stats(&mut self, ui: &mut Ui, m: &Model, x0: f32, w: f32) {
         let words = m.w;
         let two = m.two();
-        let k = m.stats_scale;
         let names = stat_names(words);
         let rows: Vec<Vec<(&str, String)>> = m
             .feeds
@@ -940,7 +939,7 @@ impl Overlay {
                     format!("{} {}×{}", f.codec, f.size.0, f.size.1),
                     format!("{:.0} fps", f.fps),
                     format!("{:.0} fps", f.shown),
-                    format!("{:.1} ms  (p95 {:.1})", f.p50, f.p95),
+                    if two { format!("{:.1} / {:.1} ms", f.p50, f.p95) } else { format!("{:.1} ms  (p95 {:.1})", f.p50, f.p95) },
                     (f.skipped + f.failed).to_string(),
                     format!("{:.1} Mbps", f.mbps),
                     if f.audio_ms > 0 { format!("{} ms", f.audio_ms) } else { "–".into() },
@@ -951,29 +950,37 @@ impl Overlay {
         if rows.iter().all(|r: &Vec<_>| r.is_empty()) {
             return;
         }
-        let bw = (268.0 * k).min(w - 24.0);
-        let lh = 21.0 * k;
-        let head = if two { 24.0 * k } else { 0.0 };
-        let gap = 8.0 * k;
-        let bh = rows.iter().map(|r| r.len() as f32 * lh + head).sum::<f32>() + 20.0 + if two { gap } else { 0.0 };
+        // 窓のボタンと下のバーを避ける。入りきらない高さなら、文字ごと縮める
+        let h = ui.p.dips().1;
         let (right, low) = (matches!(m.stats_corner, Corner::TopRight | Corner::BottomRight), matches!(m.stats_corner, Corner::BottomLeft | Corner::BottomRight));
-        let r = Rect::new(if right { x0 + w - bw - 12.0 } else { x0 + 12.0 }, if low { ui.p.dips().1 - bh - 12.0 } else { 12.0 }, bw, bh);
+        let lines = rows[0].len() as f32 + if two { 1.15 } else { 0.0 };
+        let mut k = m.stats_scale.min((h - 24.0 - 20.0) / (lines * 21.0)).max(0.55);
+        let wide = if two { 372.0 } else { 268.0 };
+        k = k.min(((w - 24.0) / wide).max(0.55));
+        let (bw, lh) = (wide * k, 21.0 * k);
+        let bh = lines * lh + 20.0 * k;
+        let (top, foot) = (if right && w > 180.0 { 56.0 } else { 12.0 }, if w < 1180.0 { 76.0 } else { 12.0 });
+        let y = if low { h - bh - foot } else { top }.min(h - bh - 12.0).max(12.0);
+        let r = Rect::new(if right { x0 + w - bw - 12.0 } else { x0 + 12.0 }, y, bw, bh);
         ui.p.fill(r, 10.0, ui.t.paper);
-        let mut y = r.y + 10.0;
+        let (pad, label) = (14.0 * k, 96.0 * k);
+        let n = rows.len();
+        let col = (bw - pad * 2.0 - label) / n as f32;
         for (i, rs) in rows.iter().enumerate() {
+            let x = r.x + pad + label + col * i as f32;
+            let mut y = r.y + 10.0 * k;
             if two {
-                if i > 0 {
-                    y += gap;
-                }
                 // 共有に写すときは、端末の名前を出さない
                 let own = &m.feeds.iter().flatten().nth(i).unwrap().name;
                 let name = if m.stats_shared { [words.t("主画面", "Main"), words.t("副画面", "Second")][i] } else { own };
-                ui.p.text(Rect::new(r.x + 14.0, y, bw - 28.0, head), name, Font::new(12.5 * k).weight(600), ui.t.accent);
-                y += head;
+                ui.p.text(Rect::new(x + 8.0 * k, y, col - 8.0 * k, lh), name, Font::new(12.0 * k).weight(600).right(), ui.t.accent);
+                y += lh * 1.15;
             }
             for (a, b) in rs {
-                ui.p.text(Rect::new(r.x + 14.0, y, 118.0 * k, lh), a, Font::new(12.0 * k), ui.t.soft);
-                ui.p.text(Rect::new(r.x + 110.0 * k, y, bw - 14.0 - 110.0 * k, lh), b, Font::new(12.0 * k).weight(500).right().tabular(), ui.t.ink);
+                if i == 0 {
+                    ui.p.text(Rect::new(r.x + pad, y, label + 14.0 * k, lh), a, Font::new(12.0 * k), ui.t.soft);
+                }
+                ui.p.text(Rect::new(x, y, col, lh), b, Font::new(12.0 * k).weight(500).right().tabular(), ui.t.ink);
                 y += lh;
             }
         }
