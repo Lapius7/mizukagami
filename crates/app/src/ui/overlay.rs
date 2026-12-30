@@ -174,7 +174,8 @@ impl Overlay {
 
     fn after(&mut self, ui: &mut Ui, next: Option<f64>) -> Option<f64> {
         if ui.busy {
-            return Some(ui.now);
+            // 動きは毎秒 120 回まで
+            return Some(ui.now + 8.0);
         }
         [next, ui.again].into_iter().flatten().reduce(f64::min)
     }
@@ -265,7 +266,11 @@ impl Overlay {
             ui.p.ring(cx, y, r, t.accent.a(a), 2.0);
             ui.p.transform(Matrix3x2::identity());
         }
-        ui.busy |= !ui.still;
+        // ゆっくり広がる波なので、毎秒 30 回で足りる。映像の始まりと重なるため、描く量を抑える
+        if !ui.still {
+            let t = ui.now + 33.0;
+            ui.again = Some(ui.again.map_or(t, |a| a.min(t)));
+        }
     }
 
     fn phone_state(&mut self, ui: &mut Ui, phase: &Phase) -> [f32; 3] {
