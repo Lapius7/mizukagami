@@ -83,6 +83,7 @@ fn main() {
             seconds: get("--seconds").and_then(|s| s.parse().ok()).unwrap_or(20.0),
             gpu: get("--gpu").unwrap_or_default(),
             mdns: a.iter().any(|x| x == "--mdns"),
+            one: get("--one"),
             hush: a.iter().any(|x| x == "--hush"),
             speaker: a.iter().any(|x| x == "--speaker"),
             script: script.split(',').filter_map(|s| s.split_once(':').and_then(|(t, c)| Some((t.trim().parse().ok()?, c.to_string())))).collect(),

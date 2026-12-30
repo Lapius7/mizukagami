@@ -8,7 +8,7 @@ use crate::clock::now_ns;
 use crate::crypto::{apply_ctr, audio_decrypt, random, sha512, video_cipher};
 use crate::fairplay::FairPlay;
 use crate::mirror::{parse_config, parse_header, to_annexb, VideoConfig, VideoPacket, HEADER};
-use crate::net::{accept_from, is_timeout, read_full, udp};
+use crate::net::{accept_from, is_timeout, peer_no, read_full, udp};
 use crate::ntp::{self, Clock};
 use crate::pairing::{Identity, Verify};
 use crate::rtsp::{Conn, Request, Response};
@@ -33,6 +33,8 @@ const IDLE: Duration = Duration::from_secs(60);
 /// 2 秒ごとに届く /feedback が、これだけ途絶えたら切れたとみなす。
 const FEEDBACK_LOST: Duration = Duration::from_secs(12);
 const STALL: Duration = Duration::from_secs(10);
+/// つながった後、次の段階(映像の接続、最初の絵)をこれだけ待って来なければ、待機に戻す。
+const STEP: Duration = Duration::from_secs(15);
 const PIN_LIFE: Duration = Duration::from_secs(180);
 const PIN_TRIES: u32 = 5;
 /// 総当たりを防ぐ、受信側全体での失敗の上限(10 分あたり)。
@@ -60,8 +62,23 @@ pub enum Closed {
     Ended,
     /// 通信が途切れた。
     Lost,
+    /// 途中まで進んだが、映像が届かなかった。
+    Stalled,
     /// 受信側から切った、または同じ端末の新しい接続に置き換わった。
     Replaced,
+}
+
+/// 映像が出るまでの段階。何を待っているかを画面に出すために使う。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// 端末から接続が来た。
+    Reached,
+    /// その接続が、映像の準備まで進まずに閉じた。
+    Left,
+    /// PIN が合った。
+    Paired,
+    /// PIN を入れないまま時間が過ぎた。
+    PinExpired,
 }
 
 /// 受信側を使うアプリが実装する窓口。
@@ -72,6 +89,7 @@ pub trait Host: Send + Sync + 'static {
     fn trust(&self, key: [u8; 32], device: &DeviceInfo);
     /// 新しい送信元。`None` を返すと断る。
     fn open_source(&self, id: SourceId, device: &DeviceInfo) -> Option<Arc<dyn Sink>>;
+    fn step(&self, _: Step) {}
     fn log(&self, line: &str);
 }
 
@@ -98,6 +116,7 @@ pub trait Sink: Send + Sync {
 
 struct PinState {
     pin: String,
+    shown: Instant,
     until: Instant,
     left: u32,
 }
@@ -125,6 +144,8 @@ struct Shared {
     live: Mutex<HashMap<SourceId, Live>>,
     next_id: AtomicU32,
     connections: AtomicU32,
+    /// これまでに受けた接続の数。記録で見分ける番号にする。
+    opened: AtomicU32,
     stop: AtomicBool,
 }
 
@@ -163,6 +184,7 @@ impl Server {
             live: Mutex::default(),
             next_id: AtomicU32::new(1),
             connections: AtomicU32::new(0),
+            opened: AtomicU32::new(0),
             stop: AtomicBool::new(false),
         });
         let mut listeners = vec![];
@@ -176,6 +198,16 @@ impl Server {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// 表示中の PIN を取り消す。端末側の入力も通らなくなる。
+    pub fn cancel_pin(&self) {
+        let mut p = self.shared.pins.lock().unwrap();
+        if !p.active.is_empty() {
+            p.active.clear();
+            self.shared.host.log("pin cancelled here");
+            self.shared.show_pin(&p);
+        }
     }
 
     /// 指定した送信元を切る。
@@ -209,27 +241,43 @@ impl Drop for Server {
 }
 
 fn listen(l: TcpListener, sh: Arc<Shared>) {
+    let mut failed = 0;
     while !sh.stop.load(Ordering::Acquire) {
         sh.expire_pins();
         match l.accept() {
             Ok((s, peer)) => {
+                let n = sh.opened.fetch_add(1, Ordering::Relaxed) + 1;
+                let who = peer_no(peer.ip());
                 if sh.connections.load(Ordering::Acquire) as usize >= MAX_CONNECTIONS {
+                    sh.host.log(&format!("connection {n} from peer {who} refused: too many"));
                     continue;
                 }
                 sh.connections.fetch_add(1, Ordering::AcqRel);
-                sh.host.log("connection opened");
+                sh.host.log(&format!("connection {n} opened by peer {who}"));
                 let sh2 = sh.clone();
                 let r = std::thread::Builder::new().name("rtsp".into()).spawn(move || {
-                    if let Err(e) = serve(s, peer, &sh2) {
-                        sh2.host.log(&format!("connection ended: {:?}", e.kind()));
-                    }
+                    let t = Instant::now();
+                    sh2.host.step(Step::Reached);
+                    let mut last = "nothing";
+                    let r = serve(s, peer, n, &sh2, &mut last);
+                    let why = r.err().map_or("closed".to_string(), |e| format!("{:?}", e.kind()));
+                    sh2.host.log(&format!("connection {n} ended after {:.1} s: {why}, last request {last}", t.elapsed().as_secs_f32()));
+                    sh2.host.step(Step::Left);
                     sh2.connections.fetch_sub(1, Ordering::AcqRel);
                 });
                 if r.is_err() {
                     sh.connections.fetch_sub(1, Ordering::AcqRel);
                 }
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                if !is_timeout(&e) {
+                    failed += 1;
+                    if failed <= 5 {
+                        sh.host.log(&format!("accept failed: {:?}", e.kind()));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -245,6 +293,8 @@ impl Shared {
         let now = Instant::now();
         p.active.retain(|_, s| s.until > now);
         if p.active.len() != n {
+            self.host.log(&format!("pin expired: not entered within {} s", PIN_LIFE.as_secs()));
+            self.host.step(Step::PinExpired);
             self.show_pin(&p);
         }
     }
@@ -253,10 +303,11 @@ impl Shared {
         let mut p = self.pins.lock().unwrap();
         p.fails.retain(|t| t.elapsed() < PIN_WINDOW);
         if p.fails.len() >= PIN_FAILS || p.active.len() >= 8 {
+            self.host.log("pin refused: too many attempts");
             return false;
         }
         let pin = format!("{:04}", u32::from_le_bytes(random()) % 10000);
-        p.active.insert(ip, PinState { pin, until: Instant::now() + PIN_LIFE, left: PIN_TRIES });
+        p.active.insert(ip, PinState { pin, shown: Instant::now(), until: Instant::now() + PIN_LIFE, left: PIN_TRIES });
         self.show_pin(&p);
         true
     }
@@ -265,6 +316,7 @@ impl Shared {
         let mut p = self.pins.lock().unwrap();
         let s = p.active.get_mut(&ip)?;
         s.left = s.left.checked_sub(1)?;
+        self.host.log(&format!("pin entered on the device {:.1} s after it was shown", s.shown.elapsed().as_secs_f32()));
         Some(s.pin.clone())
     }
     fn pin_failed(&self) {
@@ -275,6 +327,7 @@ impl Shared {
         p.active.remove(&ip);
         p.passed.retain(|k| k.0 != key && k.1.elapsed() < PIN_LIFE);
         p.passed.push((key, Instant::now()));
+        self.host.step(Step::Paired);
         self.show_pin(&p);
     }
     fn just_passed(&self, key: &[u8; 32]) -> bool {
@@ -307,6 +360,8 @@ struct Session {
     sink: Arc<dyn Sink>,
     video: Option<Stream>,
     audio: Option<(Stream, Arc<Mutex<Audio>>)>,
+    /// 前に開いた音声の口。端末がまだ送っているかを数えるために残す。
+    old: Option<UdpSocket>,
     _time: Option<Stream>,
 }
 
@@ -324,9 +379,15 @@ struct State<'a> {
     volume: f32,
     feedback: bool,
     ended: bool,
+    stalled: Arc<AtomicBool>,
+    /// 映像も音声も開いていない状態になった時刻。
+    bare: Instant,
+    /// 開いた音声の数。
+    voices: u32,
+    no: u32,
 }
 
-fn serve(stream: TcpStream, peer: SocketAddr, sh: &Shared) -> io::Result<()> {
+fn serve(stream: TcpStream, peer: SocketAddr, no: u32, sh: &Shared, last: &mut &'static str) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(crate::net::POLL))?;
@@ -347,11 +408,22 @@ fn serve(stream: TcpStream, peer: SocketAddr, sh: &Shared) -> io::Result<()> {
         volume: 0.0,
         feedback: false,
         ended: false,
+        stalled: Default::default(),
+        bare: Instant::now(),
+        voices: 0,
+        no,
     };
     let mut conn = Conn::new(stream);
     let result = loop {
+        let bare = st.session.as_ref().is_some_and(|s| s.video.is_none() && s.audio.is_none());
+        if bare && st.bare.elapsed() > STEP {
+            st.log("timed out: the device did not start a stream");
+            st.stalled.store(true, Ordering::Release);
+            break Err(io::ErrorKind::TimedOut.into());
+        }
         let idle = match (&st.session, st.feedback) {
             (None, _) => IDLE,
+            _ if bare => STEP + Duration::from_secs(1),
             (Some(_), true) => FEEDBACK_LOST,
             // /feedback を送らない送信側は、映像か音声が続く限り保つ
             (Some(_), false) => Duration::from_secs(3600),
@@ -362,7 +434,15 @@ fn serve(stream: TcpStream, peer: SocketAddr, sh: &Shared) -> io::Result<()> {
         let r = match conn.read(&st.stop, idle) {
             Ok(Some(r)) => r,
             Ok(None) => break Ok(()),
-            Err(e) => break Err(e),
+            Err(e) => {
+                if is_timeout(&e) {
+                    st.log(&format!("timed out: no request for {} s", idle.as_secs()));
+                    if bare {
+                        st.stalled.store(true, Ordering::Release);
+                    }
+                }
+                break Err(e);
+            }
         };
         let mut resp = Response {
             protocol: "RTSP/1.0".into(),
@@ -379,7 +459,7 @@ fn serve(stream: TcpStream, peer: SocketAddr, sh: &Shared) -> io::Result<()> {
         if r.method != "RECORD" {
             resp.headers.push(("Audio-Jack-Status", "connected; type=digital".into()));
         }
-        st.trace(&r, &resp);
+        *last = st.trace(&r, &resp);
         if resp.close {
             resp.headers.push(("Connection", "close".into()));
         }
@@ -400,20 +480,27 @@ impl State<'_> {
     }
 
     /// どこまで進んだかを追えるように残す。番地や名前が入る URL と本文は書かない。
-    fn trace(&self, r: &Request, out: &Response) {
+    fn trace(&self, r: &Request, out: &Response) -> &'static str {
         const KNOWN: &[&str] = &["/info", "/pair-setup", "/pair-verify", "/pair-pin-start", "/pair-setup-pin", "/fp-setup", "/feedback", "/command", "/audioMode"];
         const METHODS: &[&str] = &["GET", "POST", "OPTIONS", "SETUP", "RECORD", "GET_PARAMETER", "SET_PARAMETER", "FLUSH", "TEARDOWN"];
         let path = KNOWN.iter().find(|k| r.url.split('?').next() == Some(k)).copied().unwrap_or("");
         // 2 秒ごとの生存確認は残さない
         if path == "/feedback" {
-            return;
+            return path;
         }
         let method = METHODS.iter().find(|m| **m == r.method).copied().unwrap_or("OTHER");
-        self.log(&format!("rtsp {method} {path} body={} -> {} body={}", r.body.len(), out.status.0, out.body.len()));
-        if method == "SETUP" {
-            if let Some(q) = bplist::parse(&r.body) {
-                self.log(&format!("  setup {}", q.outline()));
-            }
+        let mut more = String::new();
+        if matches!(method, "SETUP" | "TEARDOWN") || matches!(path, "/audioMode" | "/command") {
+            // 値を残すのは、音声と版に関わる決まった項目だけ
+            more = bplist::parse(&r.body).map_or(" unreadable".into(), |q| format!(" {}", q.outline()));
+        } else if method == "SET_PARAMETER" {
+            more = format!(" volume={:.1}", self.volume);
+        }
+        self.log(&format!("rtsp {} {method} {path} body={} -> {} body={}{more}", self.no, r.body.len(), out.status.0, out.body.len()));
+        if path.is_empty() {
+            method
+        } else {
+            path
         }
     }
 
@@ -658,7 +745,8 @@ impl State<'_> {
             }
         }
         res.set("timingPort", local as u64).set("eventPort", 0u64);
-        self.session = Some(Session { id, key: aes, iv, clock, sink, video: None, audio: None, _time: time });
+        self.bare = Instant::now();
+        self.session = Some(Session { id, key: aes, iv, clock, sink, video: None, audio: None, old: None, _time: time });
         Ok(())
     }
 
@@ -675,10 +763,12 @@ impl State<'_> {
                 let (peer, sink, stop2) = (self.peer, s.sink.clone(), stop.clone());
                 let (host, all) = (self.sh.host.clone(), self.stop.clone());
                 let feedback = self.control.try_clone().ok();
+                let stalled = self.stalled.clone();
                 let t = std::thread::Builder::new().name("video".into()).spawn(move || {
-                    let r = video(&l, peer, cipher, &*sink, &stop2);
+                    let r = video(&l, peer, cipher, &*sink, &stop2, &*host);
                     sink.video_stopped();
                     if let Err(e) = r {
+                        stalled.store(e.kind() == io::ErrorKind::NotConnected, Ordering::Release);
                         host.log(&format!("video stream ended: {:?}", e.kind()));
                         // 映像が壊れた、または途切れたら、つなぎ直しに備えて接続ごと閉じる
                         if !stop2.load(Ordering::Acquire) && !all.load(Ordering::Acquire) {
@@ -704,17 +794,21 @@ impl State<'_> {
                 };
                 let (data, ctl) = (udp(self.local).ok()?, udp(self.local).ok()?);
                 let _ = SockRef::from(&data).set_recv_buffer_size(256 * 1024);
+                let old = s.old.take();
+                s.old = data.try_clone().ok();
                 d.set("dataPort", data.local_addr().ok()?.port() as u64)
                     .set("controlPort", ctl.local_addr().ok()?.port() as u64)
                     .set("type", 96u64);
                 let remote = q.uint("controlPort").and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
-                let a = Arc::new(Mutex::new(Audio::new(format, s.key, s.iv, s.clock.clone(), s.sink.clone())));
+                self.voices += 1;
+                let tag = format!("audio {}.{}", s.id, self.voices);
+                let a = Arc::new(Mutex::new(Audio::new(format, s.key, s.iv, s.clock.clone(), s.sink.clone(), tag, self.sh.host.clone())));
                 s.sink.audio_start(format);
                 let peer = self.peer;
                 let ctl2 = ctl.try_clone().ok()?;
                 let (a1, a2, s1, s2) = (a.clone(), a.clone(), stop.clone(), stop.clone());
                 let to = remote.map(|p| SocketAddr::new(peer, p));
-                let t1 = std::thread::Builder::new().name("audio".into()).spawn(move || audio_data(data, ctl2, peer, to, a1, s1));
+                let t1 = std::thread::Builder::new().name("audio".into()).spawn(move || audio_data(data, ctl2, peer, to, a1, s1, old));
                 let t2 = std::thread::Builder::new().name("audio-ctl".into()).spawn(move || audio_control(ctl, peer, a2, s2));
                 s.audio = Some((Stream { stop, threads: [t1.ok(), t2.ok()].into_iter().flatten().collect() }, a));
             }
@@ -734,6 +828,7 @@ impl State<'_> {
                     _ => {}
                 }
             }
+            self.bare = Instant::now();
             // どちらかが残っていれば、接続は続ける
             out.close = s.audio.is_none() && s.video.is_none();
         }
@@ -751,6 +846,8 @@ impl State<'_> {
             Closed::Replaced
         } else if self.ended {
             Closed::Ended
+        } else if self.stalled.load(Ordering::Acquire) {
+            Closed::Stalled
         } else {
             // TEARDOWN なしで閉じられた
             Closed::Lost
@@ -766,11 +863,40 @@ fn video(
     mut cipher: crate::crypto::Ctr,
     sink: &dyn Sink,
     stop: &AtomicBool,
+    host: &dyn Host,
 ) -> io::Result<()> {
-    let mut s = accept_from(l, peer, stop, Duration::from_secs(30))?;
+    let t = Instant::now();
+    let never = |what: &str| {
+        host.log(&format!("timed out: {what} for {} s", STEP.as_secs()));
+        io::Error::from(io::ErrorKind::NotConnected)
+    };
+    let mut s = match accept_from(l, peer, stop, STEP) {
+        Err(_) if stop.load(Ordering::Acquire) => return Ok(()),
+        Err(e) if is_timeout(&e) => return Err(never("no video connection")),
+        r => r?,
+    };
+    let open = t.elapsed();
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(crate::net::POLL))?;
     let _ = SockRef::from(&s).set_recv_buffer_size(4 << 20);
+    // 最初の 1 バイトだけは期限つきで待つ。映り始めた後は、画面が止まれば何も届かない
+    loop {
+        match s.peek(&mut [0]) {
+            Err(e) if is_timeout(&e) => {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if t.elapsed() > open + STEP {
+                    return Err(never("no video data"));
+                }
+            }
+            r => {
+                r?;
+                break;
+            }
+        }
+    }
+    host.log(&format!("video connected after {} ms, first data after {} ms", open.as_millis(), t.elapsed().as_millis()));
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
     let mut cfg: Option<Arc<VideoConfig>> = None;
     let mut active = true;
@@ -848,11 +974,45 @@ struct Audio {
     out: Vec<Out>,
     pcm: Vec<f32>,
     last: Option<(u32, usize)>,
+    tag: String,
+    host: Arc<dyn Host>,
+    seen: Heard,
+}
+
+/// 音声がどこまで届いたかの数え上げ。音が出ないときに、届いていないのか、
+/// 中身がないのか、こちらで捨てたのかを見分ける。
+struct Heard {
+    start: Instant,
+    told: Instant,
+    packets: u64,
+    /// 端末以外の番地から来て捨てたもの。
+    stranger: u64,
+    resent: u64,
+    sync: u64,
+    odd: u64,
+    /// 閉じた後の、前の口に届いた数。
+    stale: u64,
+    errors: u64,
+    frames: u64,
+    failed: u64,
+    /// 音の大きさ(前回の記録から)。
+    sum: f64,
+    count: u64,
+    peak: f32,
+    last: Option<Instant>,
+    gap: Duration,
+    first_frame: bool,
+    first_sound: bool,
 }
 
 impl Audio {
-    fn new(format: AudioFormat, key: [u8; 16], iv: [u8; 16], clock: Arc<Clock>, sink: Arc<dyn Sink>) -> Self {
+    fn new(format: AudioFormat, key: [u8; 16], iv: [u8; 16], clock: Arc<Clock>, sink: Arc<dyn Sink>, tag: String, host: Arc<dyn Host>) -> Self {
+        let now = Instant::now();
+        let seen = Heard { start: now, told: now, packets: 0, stranger: 0, resent: 0, sync: 0, odd: 0, stale: 0, errors: 0, frames: 0, failed: 0, sum: 0.0, count: 0, peak: 0.0, last: None, gap: Duration::ZERO, first_frame: false, first_sound: false };
         Audio {
+            tag,
+            host,
+            seen,
             format,
             key,
             iv,
@@ -864,6 +1024,33 @@ impl Audio {
             out: vec![],
             pcm: vec![],
             last: None,
+        }
+    }
+    fn tell(&self, s: &str) {
+        self.host.log(&format!("{} at {:.3} s: {s}", self.tag, self.seen.start.elapsed().as_secs_f64()));
+    }
+    /// 前回からの分ではなく、開いてからの合計を残す。大きさと間隔だけは区間ごと。
+    fn report(&mut self, end: bool) {
+        let (h, o) = (&self.seen, &self.order);
+        let db = if h.sum > 0.0 { format!("{:.1} dB", 10.0 * (h.sum / h.count as f64).log10()) } else { "silent".into() };
+        let s = format!(
+            "{}packets {} (empty {} repeated {} short {} stranger {} resent {}) decoded {} failed {} lost {} jumps {} sync {} other {} old port {} errors {} rms {db} peak {:.3} longest gap {} ms",
+            if end { "end, " } else { "" }, h.packets, o.empty, o.again, o.short, h.stranger, h.resent, h.frames, h.failed, o.lost, o.jumps, h.sync, h.odd, h.stale, h.errors, h.peak, h.gap.as_millis()
+        );
+        self.tell(&s);
+        let h = &mut self.seen;
+        (h.told, h.sum, h.count, h.peak, h.gap) = (Instant::now(), 0.0, 0, 0.0, Duration::ZERO);
+    }
+    fn arrived(&mut self, pkt: &[u8]) {
+        let now = Instant::now();
+        if self.seen.packets == 0 && pkt.len() >= 4 {
+            let s = format!("first packet, kind {} length {} number {}", pkt[1] & 0x7f, pkt.len(), u16::from_be_bytes([pkt[2], pkt[3]]));
+            self.tell(&s);
+        }
+        let h = &mut self.seen;
+        h.packets += 1;
+        if let Some(l) = h.last.replace(now) {
+            h.gap = h.gap.max(now - l);
         }
     }
     fn flush(&mut self) {
@@ -897,6 +1084,12 @@ impl Audio {
                             true
                         }
                     };
+                    self.seen.frames += ok as u64;
+                    self.seen.failed += !ok as u64;
+                    if !std::mem::replace(&mut self.seen.first_frame, true) {
+                        let s = format!("first frame, {} bytes, decoded {ok}", data.len());
+                        self.tell(&s);
+                    }
                     if !ok {
                         self.sink.audio_lost();
                     }
@@ -917,12 +1110,23 @@ impl Audio {
                 }
             }
             if !self.pcm.is_empty() {
+                let h = &mut self.seen;
+                let top = self.pcm.iter().fold(0f32, |a, b| a.max(b.abs()));
+                h.peak = h.peak.max(top);
+                h.sum += self.pcm.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                h.count += self.pcm.len() as u64;
+                if top > 0.001 && !std::mem::replace(&mut h.first_sound, true) {
+                    self.tell("first sound");
+                }
                 self.sink.audio_pcm(&self.pcm, ts);
             }
         }
         self.out = out;
     }
 }
+
+/// 音声の数え上げを記録に残す間隔。
+const REPORT: Duration = Duration::from_secs(5);
 
 fn audio_data(
     data: UdpSocket,
@@ -931,24 +1135,49 @@ fn audio_data(
     to: Option<SocketAddr>,
     a: Arc<Mutex<Audio>>,
     stop: Arc<AtomicBool>,
+    old: Option<UdpSocket>,
 ) {
     let mut b = [0u8; MAX_PACKET + 1];
     let mut seq = 0u16;
+    a.lock().unwrap().tell("opened");
+    if let Some(o) = &old {
+        let _ = o.set_nonblocking(true);
+    }
+    let stale = |b: &mut [u8]| old.as_ref().map_or(0, |o| std::iter::from_fn(|| o.recv_from(b).ok()).take(4096).count() as u64);
+    // 閉じる前に届いていた分は数えない
+    stale(&mut b);
     while !stop.load(Ordering::Acquire) {
+        {
+            let mut a = a.lock().unwrap();
+            if a.seen.told.elapsed() >= REPORT {
+                a.seen.stale += stale(&mut b);
+                a.report(false);
+            }
+        }
         match data.recv_from(&mut b) {
             Ok((n, from)) if from.ip() == peer => {
                 let mut a = a.lock().unwrap();
+                a.arrived(&b[..n]);
                 a.packet(&b[..n]);
                 if let (Some(to), Some((first, count))) = (to, a.order.missing()) {
                     let _ = ctl.send_to(&resend_request(seq, first, count), to);
                     seq = seq.wrapping_add(1);
                 }
             }
-            Ok(_) => {}
+            Ok(_) => a.lock().unwrap().seen.stranger += 1,
             Err(e) if is_timeout(&e) => {}
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let mut a = a.lock().unwrap();
+                a.seen.errors += 1;
+                if a.seen.errors == 1 {
+                    a.tell(&format!("receive error {:?}", e.kind()));
+                }
+                drop(a);
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
+    a.lock().unwrap().report(true);
 }
 
 fn audio_control(ctl: UdpSocket, peer: IpAddr, a: Arc<Mutex<Audio>>, stop: Arc<AtomicBool>) {
@@ -959,12 +1188,21 @@ fn audio_control(ctl: UdpSocket, peer: IpAddr, a: Arc<Mutex<Audio>>, stop: Arc<A
                 0x54 if n >= 20 => {
                     let rtp = u32::from_be_bytes(b[4..8].try_into().unwrap());
                     let t = u64::from_be_bytes(b[8..16].try_into().unwrap());
-                    a.lock().unwrap().sync = Some((rtp, ntp::wall_to_ns(t)));
+                    let mut a = a.lock().unwrap();
+                    a.sync = Some((rtp, ntp::wall_to_ns(t)));
+                    a.seen.sync += 1;
+                    if a.seen.sync == 1 {
+                        a.tell("first sync");
+                    }
                 }
-                0x56 if n > 16 => a.lock().unwrap().packet(&b[4..n]),
-                _ => {}
+                0x56 if n > 16 => {
+                    let mut a = a.lock().unwrap();
+                    a.seen.resent += 1;
+                    a.packet(&b[4..n]);
+                }
+                _ => a.lock().unwrap().seen.odd += 1,
             },
-            Ok(_) => {}
+            Ok(_) => a.lock().unwrap().seen.odd += 1,
             Err(e) if is_timeout(&e) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }

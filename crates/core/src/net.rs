@@ -46,6 +46,20 @@ pub fn read_full(s: &mut TcpStream, buf: &mut [u8], stop: &AtomicBool, stall: Du
     Ok(true)
 }
 
+/// 記録に番地を書かずに、同じ相手かどうかだけを追えるようにする番号。
+pub fn peer_no(ip: IpAddr) -> usize {
+    static SEEN: std::sync::Mutex<Vec<IpAddr>> = std::sync::Mutex::new(vec![]);
+    let mut v = SEEN.lock().unwrap();
+    match v.iter().position(|x| *x == ip) {
+        Some(i) => i + 1,
+        None if v.len() < 200 => {
+            v.push(ip);
+            v.len()
+        }
+        None => 0,
+    }
+}
+
 pub fn udp(local: IpAddr) -> io::Result<UdpSocket> {
     let s = UdpSocket::bind(SocketAddr::new(local, 0))?;
     s.set_read_timeout(Some(POLL))?;

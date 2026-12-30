@@ -96,11 +96,12 @@ impl Net {
         }
         let a = choose(&all, id).ok_or(Fail::NoNetwork)?;
         log(format!("using adapter wired={} gateway={} virtual={}", a.wired, a.gateway, a.fake));
+        let h2 = host.clone();
         let server = Server::start(&[IpAddr::V4(a.ip)], 7000, profile.clone(), key.clone(), host).map_err(|e| {
             log(format!("listen failed: {:?}", e.kind()));
             Fail::Port
         })?;
-        let mdns = Mdns::start(&[a.ip], server.port(), profile.clone());
+        let mdns = Mdns::start(&[a.ip], server.port(), profile.clone(), Arc::new(move |l: &str| h2.log(l)));
         if let Err(e) = &mdns {
             log(format!("mdns failed: {:?}", e.kind()));
         }
@@ -110,8 +111,9 @@ impl Net {
 
     /// 自分の PC の中だけで待つ。試験用。
     pub fn local(port: u16, mdns: bool, profile: &Arc<RwLock<Profile>>, key: &Identity, host: Arc<dyn Host>) -> Result<Net, Fail> {
+        let h2 = host.clone();
         let server = Server::start(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port, profile.clone(), key.clone(), host).map_err(|_| Fail::Port)?;
-        let mdns = mdns.then(|| Mdns::start(&[Ipv4Addr::LOCALHOST], port, profile.clone()).ok()).flatten();
+        let mdns = mdns.then(|| Mdns::start(&[Ipv4Addr::LOCALHOST], port, profile.clone(), Arc::new(move |l: &str| h2.log(l))).ok()).flatten();
         Ok(Net { server, mdns, adapter: None })
     }
 }

@@ -4,7 +4,7 @@ members = ["crates/core", "crates/app", "crates/sender", "crates/probe"]
 default-members = ["crates/core", "crates/sender"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Lapius7 <me@lapius7.com>"]

@@ -15,12 +15,18 @@ pub struct Clock {
     offset: AtomicI64,
     rtt: AtomicU64,
     synced: AtomicBool,
+    /// 最後に答えが返った時刻(こちらの時計)。
+    seen: AtomicU64,
 }
 
 impl Clock {
     /// 送信側の時刻(起動からのナノ秒)を、こちらの時計に直す。
     pub fn to_local(&self, remote: u64) -> Option<u64> {
         self.synced.load(Ordering::Acquire).then(|| (remote as i64 - self.offset.load(Ordering::Relaxed)) as u64)
+    }
+    /// 最後に答えが返った時刻。まだなければ 0。画面が動かず映像が来ない間も、つながっているかを見分けられる。
+    pub fn seen(&self) -> u64 {
+        self.seen.load(Ordering::Relaxed)
     }
     pub fn rtt_ns(&self) -> u64 {
         self.rtt.load(Ordering::Relaxed)
@@ -77,6 +83,7 @@ pub fn run(sock: UdpSocket, peer: SocketAddr, clock: Arc<Clock>, stop: Arc<Atomi
                     clock.offset.store(best.1, Ordering::Relaxed);
                     clock.rtt.store(best.2, Ordering::Relaxed);
                     clock.synced.store(true, Ordering::Release);
+                    clock.seen.store(t4, Ordering::Relaxed);
                     break;
                 }
                 Ok(_) => {}
@@ -85,7 +92,7 @@ pub fn run(sock: UdpSocket, peer: SocketAddr, clock: Arc<Clock>, stop: Arc<Atomi
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
-        let wait = if sent < 8 { 250 } else { 3000 };
+        let wait = if sent < 8 { 250 } else { 1000 };
         let until = Instant::now() + Duration::from_millis(wait);
         while Instant::now() < until && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));

@@ -102,6 +102,10 @@ pub mod glyph {
     pub const HIDE: u16 = 0xED1A;
     pub const CHART: u16 = 0xE9D9;
     pub const WIFI: u16 = 0xE701;
+    pub const SCREEN: u16 = 0xE7F4;
+    pub const MORE: u16 = 0xE712;
+    pub const UNDO: u16 = 0xE7A7;
+    pub const SHOW: u16 = 0xE7B3;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,6 +158,8 @@ pub enum Look {
     Plain,
     Quiet,
     Danger,
+    /// いまは使えない。
+    Off,
 }
 
 struct Anim {
@@ -248,7 +254,11 @@ pub struct Popup {
     pub selected: usize,
     pub cursor: usize,
     fresh: bool,
+    /// 窓に入りきらないとき、いちばん上に見せる項目。
+    top: usize,
 }
+
+const ITEM: f32 = 34.0;
 
 impl Ui {
     pub fn new(p: Painter, t: Palette) -> Ui {
@@ -418,6 +428,11 @@ impl Ui {
         (over, over && self.active == k && self.input.down, hit)
     }
 
+    /// Tab で選べるようにするだけの部品。
+    pub fn stop(&mut self, k: Id, r: Rect) {
+        self.order.push((k, r));
+    }
+
     pub fn focus_ring(&mut self, k: Id, r: Rect, radius: f32) {
         if self.focus == k && self.ring {
             let o = Rect::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0);
@@ -471,14 +486,20 @@ impl Ui {
             Look::Plain => (self.t.control, self.t.ink),
             Look::Quiet => (self.t.hover.a(0.0), self.t.ink),
             Look::Danger => (self.t.control, self.t.danger),
+            Look::Off => (self.t.control.a(0.5), self.t.soft.a(0.55)),
         };
         let bg = if look == Look::Primary {
             let h = self.ease(id((k, "h")), over as u8 as f32, 110.0);
             let d = self.ease(id((k, "d")), down as u8 as f32, 60.0);
             base.mix(self.t.ink, 0.10 * h + 0.10 * d)
+        } else if look == Look::Off {
+            base
         } else {
             self.tone(k, over, down, base)
         };
+        if look == Look::Off && over {
+            self.cursor = Cursor::Arrow;
+        }
         self.p.fill(r, 8.0, bg);
         let f = Font::new(13.5).weight(if look == Look::Primary { 600 } else { 500 });
         if glyph != 0 {
@@ -498,7 +519,10 @@ impl Ui {
     }
 
     pub fn icon_sized(&mut self, key: impl Hash, r: Rect, glyph: u16, size: f32, tip: &str, on: bool) -> bool {
-        let k = id(key);
+        self.icon_button_id(id(key), r, glyph, size, tip, on)
+    }
+
+    fn icon_button_id(&mut self, k: Id, r: Rect, glyph: u16, size: f32, tip: &str, on: bool) -> bool {
         let (over, down, hit) = self.press(k, r);
         let o = self.ease(id((k, "o")), on as u8 as f32, 120.0);
         let base = self.t.hover.a(0.0).mix(self.t.tint, o);
@@ -622,10 +646,24 @@ impl Ui {
         self.p.icon(Rect::new(r.right() - 30.0, r.y, 20.0, r.h), glyph::DOWN, 10.0, self.t.soft);
         self.focus_ring(k, r, 8.0);
         if hit && !open {
-            self.popup = Some(Popup { id: k, at: r, items: items.to_vec(), selected: sel, cursor: sel, fresh: true });
+            self.popup = Some(Popup { id: k, at: r, items: items.to_vec(), selected: sel, cursor: sel, fresh: true, top: 0 });
             self.preset(id((k, "pop")), 0.0);
         }
         self.popup_result.filter(|p| p.0 == k).map(|p| p.1).filter(|n| *n != sel)
+    }
+
+    /// 押すと項目が並ぶボタン。選んだ番号を返す。
+    pub fn menu(&mut self, key: impl Hash, r: Rect, glyph: u16, tip: &str, items: &[String]) -> Option<usize> {
+        let k = id(key);
+        let open = self.popup.as_ref().is_some_and(|p| p.id == k);
+        if self.icon_button_id(k, r, glyph, 16.0, tip, open) && !open {
+            let f = Font::new(13.5);
+            let w = items.iter().map(|s| self.p.measure(s, f, 400.0).0).fold(120.0, f32::max) + 56.0;
+            let at = Rect::new((r.x + (r.w - w) / 2.0).max(8.0), r.y - 6.0, w.min(self.p.dips().0 - 16.0), r.h);
+            self.popup = Some(Popup { id: k, at, items: items.to_vec(), selected: usize::MAX, cursor: 0, fresh: true, top: 0 });
+            self.preset(id((k, "pop")), 0.0);
+        }
+        self.popup_result.filter(|p| p.0 == k).map(|p| p.1)
     }
 
     /// 1 行の入力欄。(変わった, 確定した, 変換候補を出す場所)
@@ -714,7 +752,9 @@ impl Ui {
 
     fn popup_rect(&self, p: &Popup) -> Rect {
         let (w, h) = self.p.dips();
-        let height = (p.items.len() as f32 * 34.0 + 8.0).min(h - 16.0);
+        // 途中で切れた項目を見せないよう、入る数だけ並べる
+        let n = (((h - 24.0) / ITEM).floor() as usize).clamp(1, p.items.len().max(1));
+        let height = n as f32 * ITEM + 8.0;
         let mut y = p.at.bottom() + 4.0;
         if y + height > h - 8.0 {
             y = (p.at.y - height - 4.0).max(8.0);
@@ -728,9 +768,9 @@ impl Ui {
         let at = self.input.at;
         let mut done = None;
         if r.contains(at.0, at.1) {
-            let i = ((at.1 - r.y - 4.0) / 34.0).floor();
-            if i >= 0.0 && (i as usize) < p.items.len() {
-                p.cursor = i as usize;
+            let i = ((at.1 - r.y - 4.0) / ITEM).floor();
+            if i >= 0.0 && i as usize + p.top < p.items.len().min(p.top + ((r.h - 8.0) / ITEM) as usize) {
+                p.cursor = i as usize + p.top;
                 if self.input.released && !p.fresh {
                     done = Some(Some(p.cursor));
                 }
@@ -739,6 +779,11 @@ impl Ui {
             done = Some(None);
         }
         let n = p.items.len();
+        let fit = ((r.h - 8.0) / ITEM) as usize;
+        if self.input.wheel != 0.0 {
+            p.top = (p.top as i32 - self.input.wheel.signum() as i32).clamp(0, (n - fit) as i32) as usize;
+        }
+        let before = p.cursor;
         for k in std::mem::take(&mut self.input.keys) {
             match k.code {
                 VK_UP => p.cursor = (p.cursor + n - 1) % n,
@@ -749,6 +794,9 @@ impl Ui {
                 VK_ESCAPE | VK_TAB => done = Some(None),
                 _ => {}
             }
+        }
+        if p.cursor != before {
+            p.top = p.top.min(p.cursor).max((p.cursor + 1).saturating_sub(fit));
         }
         p.fresh = false;
         self.input.pressed = false;
@@ -769,8 +817,9 @@ impl Ui {
         self.p.shadow(r, 10.0, 16.0, 0.28);
         self.p.fill(r, 10.0, self.t.panel);
         self.p.stroke(r, 10.0, self.t.line, 1.0);
-        for (i, s) in p.items.iter().enumerate() {
-            let q = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 34.0, r.w - 8.0, 34.0);
+        let fit = ((r.h - 8.0) / ITEM) as usize;
+        for (i, s) in p.items.iter().enumerate().skip(p.top).take(fit) {
+            let q = Rect::new(r.x + 4.0, r.y + 4.0 + (i - p.top) as f32 * ITEM, r.w - 8.0, ITEM);
             if i == p.cursor {
                 self.p.fill(q, 6.0, self.t.control);
             }
@@ -778,6 +827,11 @@ impl Ui {
             if i == p.selected {
                 self.p.icon(Rect::new(q.right() - 28.0, q.y, 20.0, q.h), glyph::CHECK, 12.0, self.t.accent);
             }
+        }
+        if fit < p.items.len() {
+            let track = r.h - 12.0;
+            let th = track * fit as f32 / p.items.len() as f32;
+            self.p.fill(Rect::new(r.right() - 6.0, r.y + 6.0 + track * p.top as f32 / p.items.len() as f32, 3.0, th), 1.5, self.t.press);
         }
         self.p.pop_fade(a);
         self.popup = Some(p);

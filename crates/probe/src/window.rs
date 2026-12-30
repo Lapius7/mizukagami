@@ -72,22 +72,36 @@ fn mark(px: &[u8], pitch: usize, w: usize, h: usize) -> u32 {
     (0..16).fold(0, |n, i| n | ((px[y * pitch + (w * (2 * i + 1) / 32) * 4 + 1] > 128) as u32) << i)
 }
 
+/// 画面の外にある、試験用の窓だけを対象にする。
+pub unsafe fn open(class: &str) -> HWND {
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    let hwnd = find(class);
+    let mut r = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut r);
+    assert!(r.left >= 15000, "画面の外にない窓は対象にしない");
+    hwnd
+}
+pub unsafe fn device() -> (ID3D11Device, ID3D11DeviceContext, IDirect3DDevice) {
+    let (mut dev, mut ctx) = (None, None);
+    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+    let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+    let mt: windows::Win32::Graphics::Direct3D11::ID3D11Multithread = ctx.cast().unwrap();
+    let _ = mt.SetMultithreadProtected(true);
+    let wdev = CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>().unwrap()).unwrap().cast().unwrap();
+    (dev, ctx, wdev)
+}
+pub unsafe fn item_for(h: HWND) -> GraphicsCaptureItem {
+    factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap().CreateForWindow(h).unwrap()
+}
+
 pub fn run(class: &str, secs: f64, out: Option<String>, hide: bool, every: Option<f64>) {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        let hwnd = find(class);
+        let hwnd = open(class);
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
-        // 所有者の画面にある窓は触らない
-        assert!(r.left >= 15000, "画面の外にない窓は対象にしない");
-        let (mut dev, mut ctx) = (None, None);
-        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
-        let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
-        let mt: windows::Win32::Graphics::Direct3D11::ID3D11Multithread = ctx.cast().unwrap();
-        let _ = mt.SetMultithreadProtected(true);
-        let wdev: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>().unwrap()).unwrap().cast().unwrap();
-        let item: GraphicsCaptureItem = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap().CreateForWindow(hwnd).unwrap();
+        let (dev, ctx, wdev) = device();
+        let item = item_for(hwnd);
         let mut size = item.Size().unwrap();
         println!("title {:?} capture size {}x{} window {}x{}", item.DisplayName().unwrap().to_string(), size.Width, size.Height, r.right - r.left, r.bottom - r.top);
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size).unwrap();

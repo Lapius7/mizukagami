@@ -26,6 +26,7 @@ struct Seen {
     clock: Option<Arc<Clock>>,
     closed: Option<Closed>,
     device: DeviceInfo,
+    starts: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -47,7 +48,11 @@ impl Sink for Tap {
     fn video_corrupt(&self) {
         self.0.lock().unwrap().corrupt += 1;
     }
-    fn audio_start(&self, _: AudioFormat) {}
+    fn audio_start(&self, _: AudioFormat) {
+        let mut s = self.0.lock().unwrap();
+        let n = s.pcm.len();
+        s.starts.push(n);
+    }
     fn audio_pcm(&self, pcm: &[f32], ts: Option<u64>) {
         let mut s = self.0.lock().unwrap();
         s.pcm.extend_from_slice(pcm);
@@ -73,6 +78,8 @@ struct Desk {
     pin: Mutex<Option<String>>,
     trusted: Mutex<Vec<([u8; 32], String)>>,
     sources: Mutex<Vec<Arc<Tap>>>,
+    log: Mutex<Vec<String>>,
+    steps: Mutex<Vec<Step>>,
 }
 
 impl Host for Desk {
@@ -91,8 +98,12 @@ impl Host for Desk {
         self.sources.lock().unwrap().push(t.clone());
         Some(t)
     }
+    fn step(&self, s: Step) {
+        self.steps.lock().unwrap().push(s);
+    }
     fn log(&self, l: &str) {
         println!("[server] {l}");
+        self.log.lock().unwrap().push(l.into());
     }
 }
 
@@ -346,6 +357,121 @@ fn audio_with_loss_and_reordering() {
     let (holes, l2) = run(2);
     assert_eq!(l2, 9, "再送がなければ欠けとして進む");
     assert!(holes.len() >= clean.len() - 960);
+}
+
+/// 実機の記録にあった並び: 音声を閉じて開き、/audioMode の後、もう一度閉じて開く。
+/// どの開き方でも、最後に開いた音声が鳴り続ける。
+#[test]
+fn audio_keeps_playing_after_it_is_reopened() {
+    let u = units(include_bytes!("../../core/tests/data/mix-eld-480.lp"));
+    // (最初の番号, 最初の時刻, 先に来る中身なしの数, 同じものを送る回数, 時計合わせを送るか)
+    let cases: [(u16, u32, usize, usize, bool); 6] = [
+        (65000, 0xffff_0000, 0, 1, true),
+        (100, 48_000, 40, 3, true),      // 前より小さい番号に戻る
+        (40_000, 3_000_000_000, 0, 3, true), // 時刻が大きく飛ぶ
+        (0, 0, 200, 3, false),           // 中身なしが 2 秒続き、時計合わせが来ない
+        (65_500, 5, 60, 3, true),        // 途中で番号が一周する
+        (64_990, 0xffff_0000, 0, 1, true), // 前の少し手前から
+    ];
+    for (seq, rtp, empty, times, clocked) in cases {
+        let (_s, d, a) = start(false);
+        let mut k = client(a, 1);
+        k.open(&mut || None, 3).unwrap();
+        let mut v = k.video().unwrap();
+        k.record().unwrap();
+        send(&mut v, &wide());
+        let play = |au: &mut Audio, n: usize, empty: usize, times: usize| {
+            for _ in 0..empty {
+                let p = au.make_empty();
+                (0..times).for_each(|_| au.send(&p).unwrap());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for x in &u[..n] {
+                let p = au.make(x);
+                (0..times).for_each(|_| au.send(&p).unwrap());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut mode = receiver_core::bplist::Value::dict();
+        mode.set("audioMode", "measurement").set("secret", "Phone 1");
+        let mode = receiver_core::bplist::write(&mode);
+        let mut old = k.audio(8, 480).unwrap();
+        old.sync(uptime()).unwrap();
+        play(&mut old, 40, 0, 1);
+        k.teardown(&[96]).unwrap();
+        std::thread::sleep(Duration::from_millis(210));
+        let mut mid = k.audio(8, 480).unwrap();
+        play(&mut mid, 0, 20, 3);
+        let r = k.request("POST", "/audioMode", PLIST, &mode).unwrap();
+        assert_eq!((r.status, r.body.len()), (200, 0));
+        k.teardown(&[96]).unwrap();
+        std::thread::sleep(Duration::from_millis(230));
+        let mut last = k.audio(8, 480).unwrap();
+        // 閉じた口へ遅れて届くものは、新しい音声に混ざらない
+        let late = old.make(&u[0]);
+        let _ = old.send(&late);
+        last.place(seq, rtp);
+        if clocked {
+            last.sync(uptime()).unwrap();
+        }
+        play(&mut last, u.len(), empty, times);
+        k.feedback().unwrap();
+        let t = d.sources.lock().unwrap()[0].clone();
+        wait("音が最後まで届く", || { let s = t.0.lock().unwrap(); s.pcm.len() - s.starts[2] == u.len() * 960 });
+        let s = t.0.lock().unwrap();
+        assert_eq!((s.starts.len(), s.lost, s.closed), (3, 0, None));
+        let e = s.pcm[s.starts[2]..].iter().map(|v| v * v).sum::<f32>();
+        assert!(e > 1.0, "無音ではない");
+        drop(s);
+        k.teardown(&[96]).unwrap();
+        // 記録から、届いた数・中身なし・音の大きさが分かり、余計な値は残らない
+        wait("記録", || d.log.lock().unwrap().iter().any(|l| l.starts_with("audio 1.3 at") && l.contains("end, ")));
+        let l = d.log.lock().unwrap().join("\n");
+        let end = l.lines().rfind(|l| l.contains("end, ")).unwrap();
+        assert!(end.contains(&format!("packets {} (empty {empty} ", (empty + u.len()) * times)), "{end}");
+        assert!(end.contains(&format!("decoded {} failed 0 lost 0", u.len())), "{end}");
+        assert!(l.contains("audioMode=measurement") && l.contains("first sound") && !l.contains("Phone 1") && !l.contains("127.0.0.1"));
+    }
+}
+
+#[test]
+fn unfinished_connections_return_to_waiting() {
+    // PIN を出したまま、受信側で取り消す
+    let (s, d, a) = start(true);
+    let mut k = client(a, 1);
+    assert!(!k.verify().unwrap());
+    k.request("POST", "/pair-pin-start", "", &[]).unwrap();
+    let pin = d.pin.lock().unwrap().clone().unwrap();
+    s.cancel_pin();
+    assert!(d.pin.lock().unwrap().is_none());
+    assert!(k.setup_pin(&pin).is_err());
+    drop(k);
+    // つながったが、映像の口を開かない・開いても何も送らない
+    let (_s, d, a) = start(false);
+    let mut k1 = client(a, 1);
+    k1.open(&mut || None, 3).unwrap();
+    let mut k2 = client(a, 2);
+    k2.open(&mut || None, 3).unwrap();
+    let _v = k2.video().unwrap();
+    let t = Instant::now();
+    while d.sources.lock().unwrap().iter().any(|s| s.0.lock().unwrap().closed.is_none()) {
+        assert!(t.elapsed() < Duration::from_secs(20), "待機に戻らない");
+        // 生存確認だけは続いている
+        let _ = (k1.feedback(), k2.feedback());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(t.elapsed() > Duration::from_secs(13));
+    for s in d.sources.lock().unwrap().iter() {
+        assert_eq!(s.0.lock().unwrap().closed, Some(Closed::Stalled));
+    }
+    // その後は、いつもどおりつながる
+    let mut k = client(a, 1);
+    k.open(&mut || None, 3).unwrap();
+    let mut v = k.video().unwrap();
+    send(&mut v, &wide());
+    let s = d.sources.lock().unwrap()[2].clone();
+    wait("frames", || s.0.lock().unwrap().frames.len() == wide().frames.len());
+    assert_eq!(d.steps.lock().unwrap()[0], Step::Reached);
 }
 
 #[test]

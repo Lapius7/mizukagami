@@ -52,6 +52,37 @@ pub struct Stats {
     pub audio_lost: AtomicU64,
     /// 受信完了から表示の指示までの時間(ナノ秒)。
     pub times: Mutex<VecDeque<(u64, u32)>>,
+    pub pace: Mutex<Pace>,
+}
+
+/// 端末が付けた時刻と、届いた時刻の間隔。端末が送る数を減らしたのか、途中で遅れたのかを見分ける。
+#[derive(Default)]
+pub struct Pace {
+    last: Option<(u64, u64)>,
+    sent: Vec<u32>,
+    got: Vec<u32>,
+}
+
+impl Pace {
+    fn add(&mut self, sent: u64, got: u64) {
+        if let Some((s, g)) = self.last.replace((sent, got)) {
+            if self.sent.len() < 4096 {
+                self.sent.push((sent.saturating_sub(s) / 1000).min(u32::MAX as u64) as u32);
+                self.got.push((got.saturating_sub(g) / 1000).min(u32::MAX as u64) as u32);
+            }
+        }
+    }
+    /// 前に読んだときからの分を文にする。
+    pub fn take(&mut self) -> String {
+        let show = |v: &mut Vec<u32>| {
+            v.sort_unstable();
+            let q = |p: f32| v.get(((v.len() as f32 * p) as usize).min(v.len().saturating_sub(1))).map_or(0.0, |x| *x as f32 / 1000.0);
+            let s = format!("p50 {:.1} p95 {:.1} max {:.1}", q(0.5), q(0.95), q(1.0));
+            v.clear();
+            s
+        };
+        format!("frame interval on device {} ms, on arrival {} ms", show(&mut self.sent), show(&mut self.got))
+    }
 }
 
 impl Stats {
@@ -76,6 +107,14 @@ pub struct Source {
     ready: Condvar,
     room: Condvar,
     pub latest: Mutex<Option<Arc<Frame>>>,
+    /// 前の接続の最後の絵。新しい絵が出るまで、代わりに映しておく。
+    pub seed: Mutex<Option<Arc<Frame>>>,
+    /// 端末ごとに決まる番号。つなぎ直しても変わらない。
+    pub key: u64,
+    /// 音声が最後に届いた時刻。無音も含む。
+    heard_at: AtomicU64,
+    /// 映像が最後に届いた時刻。
+    seen_at: AtomicU64,
     pub config: Mutex<Option<Arc<VideoConfig>>>,
     pub stats: Stats,
     /// 映像に足す遅延(ミリ秒)。復号前に待たせるので、GPU のメモリを使わない。
@@ -84,6 +123,10 @@ pub struct Source {
     pub closed: Mutex<Option<Closed>>,
     pub clock: Mutex<Option<Arc<Clock>>>,
     pub voice: Arc<Voice>,
+    /// 音声の口が開いている。
+    pub sound_open: AtomicBool,
+    /// 最後に音(無音を除く)が届いた、または口が開いた時刻。
+    pub sound_at: AtomicU64,
     gop: Mutex<Gop>,
     pub keep_gop: AtomicBool,
     raw: Mutex<Option<Arc<Raw>>>,
@@ -98,6 +141,10 @@ pub struct Source {
 impl Source {
     pub fn new(id: SourceId, device: DeviceInfo, gpu: Arc<Gpu>, output: &str, wake: Arc<Event>, notify: Arc<dyn Fn() + Send + Sync>) -> Arc<Source> {
         let s = Arc::new(Source {
+            key: crate::ui::kit::id(&device.id),
+            seed: Mutex::default(),
+            heard_at: AtomicU64::new(0),
+            seen_at: AtomicU64::new(0),
             id,
             device,
             gpu,
@@ -112,6 +159,8 @@ impl Source {
             closed: Mutex::default(),
             clock: Mutex::default(),
             voice: Voice::new(output),
+            sound_open: AtomicBool::new(false),
+            sound_at: AtomicU64::new(0),
             gop: Mutex::default(),
             keep_gop: AtomicBool::new(false),
             raw: Mutex::default(),
@@ -123,6 +172,23 @@ impl Source {
         let s2 = s.clone();
         let _ = std::thread::Builder::new().name("decode".into()).spawn(move || s2.run());
         s
+    }
+
+    /// いま映す絵。
+    pub fn picture(&self) -> Option<Arc<Frame>> {
+        let l = self.latest.lock().unwrap().clone();
+        l.or_else(|| self.seed.lock().unwrap().clone())
+    }
+    pub fn over(&self) -> bool {
+        self.closed.lock().unwrap().is_some()
+    }
+    /// 端末から何も届かなくなってからの時間(ナノ秒)。時計の答えが一度も来ない端末では、分からないので 0。
+    pub fn silence(&self) -> u64 {
+        let c = self.clock.lock().unwrap().as_ref().map_or(0, |c| c.seen());
+        if c == 0 {
+            return 0;
+        }
+        now_ns().saturating_sub(c.max(self.heard_at.load(Relaxed)).max(self.seen_at.load(Relaxed)))
     }
 
     fn push(&self, i: Item) {
@@ -281,7 +347,9 @@ impl Sink for Port {
     }
     fn video_packet(&self, pkt: VideoPacket) {
         self.0.stats.received.fetch_add(1, Relaxed);
+        self.0.seen_at.store(pkt.recv_ns, Relaxed);
         self.0.stats.bytes.fetch_add(pkt.data.len() as u64, Relaxed);
+        self.0.stats.pace.lock().unwrap().add(pkt.remote_ns, pkt.recv_ns);
         let pkt = Arc::new(pkt);
         {
             let mut g = self.0.gop.lock().unwrap();
@@ -312,11 +380,20 @@ impl Sink for Port {
     }
     fn audio_start(&self, f: AudioFormat) {
         log(format!("audio: {f:?}"));
+        // 作り直しの前から途絶えていたなら、そのまま数え続ける
+        if self.0.sound_at.load(Relaxed) == 0 {
+            self.0.sound_at.store(now_ns(), Relaxed);
+        }
+        self.0.sound_open.store(true, Relaxed);
         self.0.voice.start();
     }
     fn audio_pcm(&self, pcm: &[f32], ts: Option<u64>) {
         let v = &self.0.voice;
         v.feed(pcm);
+        self.0.heard_at.store(now_ns(), Relaxed);
+        if pcm.iter().any(|x| x.abs() > 0.0005) {
+            self.0.sound_at.store(now_ns(), Relaxed);
+        }
         if let Some(r) = &*self.0.raw.lock().unwrap() {
             r.push(Tape::Audio(pcm.to_vec(), ts.unwrap_or_else(now_ns)));
         }
@@ -328,6 +405,8 @@ impl Sink for Port {
         self.0.voice.flush();
     }
     fn audio_stop(&self) {
+        self.0.sound_open.store(false, Relaxed);
+        log(format!("sound: {}", self.0.voice.flow()));
         self.0.voice.stop();
     }
     fn audio_lost(&self) {

@@ -424,10 +424,11 @@ pub struct Mixed {
 
 /// 録画の大きさ。1 台だけなら絵の大きさに、並べるなら 16:9 に合わせる。
 pub fn output_size(scene: &Scene, wide: bool) -> (u32, u32) {
-    let size = |s: &Option<(Arc<Source>, receiver_core::layout::View)>| {
+    let size = |s: &Option<(Arc<Source>, receiver_core::layout::Views)>| {
         let (s, v) = s.as_ref()?;
         let c = s.config.lock().unwrap().clone()?;
-        Some(v.size(c.info.width as f32, c.info.height as f32))
+        let (w, h) = (c.info.width as f32, c.info.height as f32);
+        Some(v[receiver_core::layout::side(w, h)].size(w, h))
     };
     let v: Vec<_> = scene.sources.iter().filter_map(size).collect();
     let two = v.len() == 2 && scene.arrange != Arrange::Single;
@@ -909,8 +910,8 @@ fn mixed(
 /// 場面を、指定の大きさで描く。動きの途中ではなく、落ち着いた配置を使う。
 pub fn draw(gpu: &Gpu, comp: &Compositor, rtv: &ID3D11RenderTargetView, size: (f32, f32), scene: &Scene) {
     let frames = scene.frames();
-    let layers = scene.layers(&frames, size, |r: [Option<Rect>; 2]| r.map(|r| r.map(|r| (r, 1.0))));
-    comp.draw(gpu, rtv, size.0, size.1, scene.back, &layers);
+    let layers = scene.layers(&frames, scene.views(&frames), [None, None], size, |r: [Option<Rect>; 2]| r.map(|r| r.map(|r| (r, 1.0))));
+    comp.draw(gpu, rtv, size.0, size.1, scene.back, &layers, None);
 }
 
 /// 音の届いた時刻。映像に足した遅延と揃える。

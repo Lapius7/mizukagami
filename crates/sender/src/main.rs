@@ -102,6 +102,9 @@ fn main() {
                     let _ = a.sync(t + CLOCK_SHIFT);
                 }
                 let p = a.make(&u[i as usize % u.len()]);
+                if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 if (seed >> 8) as f64 / 16777216.0 * 100.0 >= loss {
                     let _ = a.send(&p);
@@ -115,10 +118,23 @@ fn main() {
     let fb = c.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
+        if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
         if fb.lock().unwrap().feedback().is_err() {
             break;
         }
     });
+    // `--mute 始まり:終わり`(秒)。無線が途切れたときのように、切断の知らせなしに黙る
+    if let Some((a, b)) = get("--mute").and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?)))) {
+        std::thread::spawn(move || {
+            for (t, on) in [(a, true), (b, false)] {
+                until(start + (t * 1e9) as u64);
+                QUIET.store(on, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+    let quiet = || QUIET.load(std::sync::atomic::Ordering::Relaxed);
     let mut late = 0u64;
     let mut sent = 0u64;
     if let Some(v) = &mut video {
@@ -135,6 +151,10 @@ fn main() {
                 break;
             }
             until(t);
+            // 届かなかった分は、つながり直したときにまとめて届く
+            while quiet() && now_ns() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             late += (now_ns() > t + 4_000_000) as u64;
             // 通信のつまりを模す
             if stall > 0.0 && i % 300 == 299 {

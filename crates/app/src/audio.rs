@@ -66,6 +66,10 @@ pub struct Voice {
     changed: AtomicBool,
     stop: AtomicBool,
     pub underruns: AtomicU64,
+    /// 受け取った量と、出力へ渡した量(1/44100 秒単位)。溜まりすぎて捨てた量は `dropped`。
+    pub fed: AtomicU64,
+    pub played: AtomicU64,
+    pub dropped: AtomicU64,
     /// 直近の音の大きさ。操作部のメーターに使う。
     peak: AtomicU32,
     /// いまの遅れ(ミリ秒)。
@@ -88,6 +92,9 @@ impl Voice {
             changed: AtomicBool::new(false),
             stop: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
+            fed: AtomicU64::new(0),
+            played: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
             peak: AtomicU32::new(0),
             latency: AtomicU32::new(0),
             thread: Mutex::new(None),
@@ -136,17 +143,24 @@ impl Voice {
         }
         self.peak.store(0, Relaxed);
     }
+    /// 出力まで届いた量。音が出ないときに、どこで止まったかを見る。
+    pub fn flow(&self) -> String {
+        let s = |a: &AtomicU64| a.load(Relaxed) as f32 / RATE as f32;
+        format!("to output {:.1} s of {:.1} s, discarded {:.1} s, gain {:.2}", s(&self.played), s(&self.fed), s(&self.dropped), self.gain())
+    }
     pub fn flush(&self) {
         self.queue.lock().unwrap().clear();
     }
     pub fn feed(&self, pcm: &[f32]) {
         let mut q = self.queue.lock().unwrap();
         q.extend(pcm);
+        self.fed.fetch_add(pcm.len() as u64 / 2, Relaxed);
         // 再生側が止まっていても、際限なく溜めない
         let max = (RATE as usize * 2) * (2000 + self.delay_ms.load(Relaxed) as usize) / 1000;
         if q.len() > max {
             let n = (q.len() - max) & !1;
             q.drain(..n);
+            self.dropped.fetch_add(n as u64 / 2, Relaxed);
         }
         let p = pcm.iter().fold(0f32, |a, b| a.max(b.abs()));
         let old = self.peak();
@@ -172,6 +186,16 @@ impl Voice {
         }
     }
 
+    /// 止めるときも、いきなり切らずに下げてから終える。
+    fn leaving(&self, m: &mut Mixer, more: &mut u32) -> bool {
+        if self.idle() {
+            return false;
+        }
+        m.closing = true;
+        *more += 1;
+        m.gain == 0.0 || *more > 8
+    }
+
     fn idle(&self) -> bool {
         !self.stop.load(Relaxed) && !self.changed.load(Relaxed)
     }
@@ -182,7 +206,8 @@ impl Voice {
         let mut out = vec![];
         let t = Instant::now();
         let mut done = 0u64;
-        while self.idle() {
+        let mut more = 0;
+        while !self.leaving(&mut m, &mut more) {
             std::thread::sleep(Duration::from_millis(10));
             let want = (t.elapsed().as_secs_f64() * 48000.0) as u64;
             m.fill(self, (want - done) as usize, 0.0, &mut out);
@@ -244,8 +269,9 @@ impl Voice {
             }
             c.Start()?;
             let mut checked = Instant::now();
-            while self.idle() {
-                if !ready.wait(500) {
+            let mut more = 0;
+            while !self.leaving(&mut m, &mut more) {
+                if !ready.wait(if m.closing { 20 } else { 500 }) {
                     continue;
                 }
                 let n = size - c.GetCurrentPadding()?;
@@ -271,6 +297,13 @@ impl Voice {
                     }
                 }
             }
+            // 下げ終えた音が出きるまで待つ
+            for _ in 0..15 {
+                if c.GetCurrentPadding()? == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             c.Stop()?;
             Ok(())
         }
@@ -287,6 +320,7 @@ struct Mixer {
     level: f64,
     running: bool,
     gain: f32,
+    closing: bool,
     chunk: Vec<f32>,
 }
 
@@ -300,6 +334,7 @@ impl Mixer {
             level: 0.0,
             running: false,
             gain: 0.0,
+            closing: false,
             chunk: vec![],
         }
     }
@@ -320,6 +355,7 @@ impl Mixer {
             if held > want + 0.15 {
                 let n = ((held - want) * RATE as f64) as usize * 2;
                 q.drain(..n);
+                v.dropped.fetch_add(n as u64 / 2, Relaxed);
                 self.level = want;
             }
         }
@@ -337,6 +373,7 @@ impl Mixer {
                 }
                 self.chunk.clear();
                 self.chunk.extend(q.drain(..n));
+                v.played.fetch_add(n as u64 / 2, Relaxed);
                 self.rs.process(&self.chunk, trim, &mut self.ready);
             }
             self.target = (self.target - 0.0005 * frames as f64 / self.rate).max(MIN_TARGET);
@@ -352,7 +389,11 @@ impl Mixer {
             r *= 0.97;
             out.extend([l, r]);
         }
-        let to = v.gain();
+        if !self.running && n == 0 {
+            // 途切れている間に 0 へ戻し、戻ったときは短く上げる
+            self.gain = 0.0;
+        }
+        let to = if self.closing { 0.0 } else { v.gain() };
         let step = 1.0 / (self.rate as f32 * 0.015);
         for s in out.chunks_exact_mut(2) {
             self.gain += (to - self.gain).clamp(-step, step);

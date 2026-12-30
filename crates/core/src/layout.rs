@@ -53,17 +53,56 @@ impl Default for View {
     }
 }
 
-pub const MAX_CROP: f32 = 0.45;
+/// 切り抜いた後に、少なくとも残す割合。
+pub const MIN_KEEP: f32 = 0.08;
 pub const MAX_ZOOM: f32 = 4.0;
 
 impl View {
     pub fn sane(mut self) -> View {
         let ok = |v: f32, d: f32| if v.is_finite() { v } else { d };
-        self.crop = self.crop.map(|c| ok(c, 0.0).clamp(0.0, MAX_CROP));
+        self.crop = sane_crop(self.crop.map(|c| ok(c, 0.0)));
         self.zoom = ok(self.zoom, 1.0).clamp(1.0, MAX_ZOOM);
         self.center = (ok(self.center.0, 0.5).clamp(0.0, 1.0), ok(self.center.1, 0.5).clamp(0.0, 1.0));
         self.turns %= 4;
         self
+    }
+
+    /// 時計回りに 90 度回す。切り抜きの辺も一緒に回す。
+    pub fn turned(self) -> View {
+        let c = self.crop;
+        View {
+            // 反転は回転の後に行うので、見た目を同じ向きに回すには逆へ進める
+            turns: (self.turns + if self.mirror { 3 } else { 1 }) % 4,
+            crop: [c[3], c[0], c[1], c[2]],
+            center: (1.0 - self.center.1, self.center.0),
+            ..self
+        }
+    }
+    /// いま見えている絵の左右を入れ替える。
+    pub fn flipped(self) -> View {
+        let c = self.crop;
+        View { mirror: !self.mirror, crop: [c[2], c[1], c[0], c[3]], center: (1.0 - self.center.0, self.center.1), ..self }
+    }
+    /// 切り抜きを、端末が送ってきたままの向きで表す。
+    pub fn source_crop(&self) -> [f32; 4] {
+        let mut c = self.crop;
+        if self.mirror {
+            c.swap(0, 2);
+        }
+        for _ in 0..self.turns % 4 {
+            c = [c[1], c[2], c[3], c[0]];
+        }
+        c
+    }
+    /// 端末が送ってきたままの向きで表した切り抜きを、いまの回転と反転に合わせて使う。
+    pub fn with_source_crop(self, mut c: [f32; 4]) -> View {
+        for _ in 0..self.turns % 4 {
+            c = [c[3], c[0], c[1], c[2]];
+        }
+        if self.mirror {
+            c.swap(0, 2);
+        }
+        View { crop: c, zoom: 1.0, center: (0.5, 0.5), ..self }
     }
 
     /// 切り抜きと回転をした後の大きさ。
@@ -90,6 +129,37 @@ impl View {
             2 => [-ax, 0.0, 1.0 - bx, 0.0, -h, 1.0 - y0],
             _ => [0.0, -h, 1.0 - y0, ax, 0.0, bx],
         }
+    }
+}
+
+fn sane_crop(c: [f32; 4]) -> [f32; 4] {
+    let mut c = c.map(|v| v.clamp(0.0, 1.0 - MIN_KEEP));
+    for i in 0..2 {
+        // 両側を合わせても、必ず一部は残す
+        let over = c[i] + c[i + 2] - (1.0 - MIN_KEEP);
+        if over > 0.0 {
+            c[i + 2] = (c[i + 2] - over).max(0.0);
+            c[i] = c[i].min(1.0 - MIN_KEEP - c[i + 2]);
+        }
+    }
+    c
+}
+
+/// 端末の画面が縦長のときと横長のときで、見せ方を分けて覚える。
+pub type Views = [View; 2];
+
+/// 縦長なら 0、横長なら 1。
+pub fn side(w: f32, h: f32) -> usize {
+    (w > h) as usize
+}
+
+/// 標準のカメラアプリの操作部を外した範囲。端末が送ってきたままの向きで、切り落とす割合。
+/// iPhone 14 Pro の縦画面で、上の帯とアイコン、下の倍率・撮影ボタン・切り替えを外す目安に、余裕を足した値。
+pub fn camera_crop(side: usize) -> [f32; 4] {
+    if side == 0 {
+        [0.0, 0.13, 0.0, 0.335]
+    } else {
+        [0.13, 0.0, 0.335, 0.0]
     }
 }
 
@@ -268,6 +338,48 @@ mod tests {
         let v = View { crop: [0.1, 0.0, 0.0, 0.0], ..Default::default() };
         assert!(near(at(&v, 0.0, 0.0), (0.1, 0.0)));
         assert_eq!(v.size(1000.0, 500.0), (900.0, 500.0));
+    }
+
+    #[test]
+    fn crop_never_removes_everything() {
+        let v = View { crop: [0.9, 0.5, 0.9, 2.0], ..Default::default() }.sane();
+        let (w, h) = v.size(1000.0, 1000.0);
+        assert!(w >= 79.0 && h >= 79.0, "{w} {h}");
+        assert!(v.crop.iter().all(|c| *c >= 0.0));
+    }
+
+    #[test]
+    fn source_crop_follows_turns_and_mirror() {
+        let c = [0.1, 0.2, 0.3, 0.05];
+        for turns in 0..4 {
+            for mirror in [false, true] {
+                let v = View { turns, mirror, ..Default::default() }.with_source_crop(c);
+                assert!(v.source_crop().iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-6));
+                // 四隅は、どの向きでも元の絵の同じ範囲に収まる
+                let (mut lo, mut hi) = ((9.0f32, 9.0f32), (-9.0f32, -9.0f32));
+                for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                    let p = at(&v, x, y);
+                    lo = (lo.0.min(p.0), lo.1.min(p.1));
+                    hi = (hi.0.max(p.0), hi.1.max(p.1));
+                }
+                assert!(near(lo, (0.1, 0.2)) && near(hi, (0.7, 0.95)), "{turns} {mirror} {lo:?} {hi:?}");
+                // 画面で見て時計回りに回る。左上にあったものは右上へ行く
+                let t = v.turned();
+                assert!(near(at(&t, 1.0, 0.0), at(&v, 0.0, 0.0)));
+                assert!(t.source_crop().iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-6));
+                let f = v.flipped();
+                assert!(near(at(&f, 1.0, 0.0), at(&v, 0.0, 0.0)));
+                assert!(f.source_crop().iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-6));
+            }
+        }
+    }
+
+    #[test]
+    fn camera_controls_are_left_out() {
+        // 縦 996x2160 で、上 12% と、上から 68% より下が操作部
+        let v = View::default().with_source_crop(camera_crop(0));
+        assert!(at(&v, 0.0, 0.0).1 > 0.12 && at(&v, 0.0, 1.0).1 < 0.68);
+        assert_eq!(v.size(996.0, 2160.0).0, 996.0);
     }
 
     #[test]

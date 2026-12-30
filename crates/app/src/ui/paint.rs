@@ -84,7 +84,7 @@ enum Surface {
     /// 透ける窓。DirectComposition で重ねる。
     Layered { chain: IDXGISwapChain1, _dev: IDCompositionDevice, _target: IDCompositionTarget, _visual: IDCompositionVisual },
     Window { chain: IDXGISwapChain1 },
-    Image(Target),
+    Image(Arc<Target>),
 }
 
 pub struct Painter {
@@ -167,7 +167,7 @@ impl Painter {
                     let _ = f.MakeWindowAssociation(h, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
                     Surface::Window { chain }
                 }
-                Kind::Image => Surface::Image(gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?),
+                Kind::Image => Surface::Image(Arc::new(gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?)),
             };
             let mut fonts = None;
             dw.GetSystemFontCollection(&mut fonts, false)?;
@@ -224,7 +224,7 @@ impl Painter {
                     chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
                 }
                 Surface::Image(t) => {
-                    *t = self.gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                    *t = Arc::new(self.gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?);
                     Ok(())
                 }
             }
@@ -284,7 +284,8 @@ impl Painter {
         self.gpu.read_back(&t.tex)
     }
 
-    pub fn image(&self) -> Option<&Target> {
+    /// 描いた絵。描画と読み出しは同じ順番の列に積まれるので、描き終えたものがそのまま見える。
+    pub fn image(&self) -> Option<&Arc<Target>> {
         match &self.surface {
             Surface::Image(t) => Some(t),
             _ => None,

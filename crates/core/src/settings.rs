@@ -1,6 +1,6 @@
 //! 設定の読み書き。`キー=値` の並びで、知らないキーや壊れた値は無視する。
 
-use crate::layout::{Arrange, View, Wipe};
+use crate::layout::{Arrange, View, Views, Wipe};
 use std::collections::BTreeMap;
 
 pub struct Store(pub BTreeMap<String, String>);
@@ -80,7 +80,12 @@ impl From<ArrangeKey> for Arrange {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
     pub name: String,
-    pub view: View,
+    /// 端末の画面が縦長のときと横長のとき。
+    pub views: Views,
+    /// 「カメラの操作部を隠す」を使っているか。向きごと。
+    pub camera: [bool; 2],
+    /// そのときの切り抜き。直していれば、その値を覚える。端末が送ってきた向きで表す。
+    pub camera_crop: [Option<[f32; 4]>; 2],
     pub volume: f32,
     /// `None` は、主画面なら鳴らし、ワイプなら消す。
     pub muted: Option<bool>,
@@ -91,7 +96,7 @@ pub struct Device {
 
 impl Default for Device {
     fn default() -> Self {
-        Device { name: String::new(), view: View::default(), volume: 1.0, muted: None, delay_ms: 0, main: true }
+        Device { name: String::new(), views: Default::default(), camera: [false; 2], camera_crop: [None; 2], volume: 1.0, muted: None, delay_ms: 0, main: true }
     }
 }
 
@@ -117,6 +122,8 @@ Action {
     Arrange = "arrange",
     Stats = "stats",
     Settings = "settings",
+    Crop = "crop",
+    Camera = "camera",
 });
 
 /// 仮想キーと修飾(1: Ctrl、2: Alt、4: Shift)。0 は割り当てなし。
@@ -144,6 +151,8 @@ impl Action {
             Action::Arrange => k(b'L' as u16, 0),
             Action::Stats => k(b'I' as u16, 0),
             Action::Settings => k(0xbc, 1), // Ctrl+,
+            Action::Crop => k(b'C' as u16, 0),
+            Action::Camera => k(b'K' as u16, 0),
         }
     }
 }
@@ -173,9 +182,12 @@ pub struct Settings {
     pub folder: String,
     pub record: Record,
     pub record_auto: bool,
-    pub share_safe: bool,
+    /// 計測表示だけは、画面共有に写すかを選べる。
+    pub stats_shared: bool,
     pub tray: bool,
     pub stats: bool,
+    /// 切れた端末が戻るのを待つ秒数。
+    pub hold: u32,
     pub keys: Vec<Key>,
     /// 窓の位置と大きさ。面積と中心を覚え、縦横が変わっても置き直せるようにする。
     pub place: Option<[i32; 4]>,
@@ -230,21 +242,27 @@ impl Settings {
         let mut devices = BTreeMap::new();
         for id in s.0.keys().filter_map(|k| k.strip_prefix("device.")?.strip_suffix(".name")) {
             let k = |f: &str| format!("device.{id}.{f}");
-            let v = s.floats::<9>(&k("view")).map_or(View::default(), |v| {
-                View {
+            let view = |f: &str| {
+                let v = s.floats::<9>(&k(f))?;
+                Some(View {
                     crop: [v[0], v[1], v[2], v[3]],
                     zoom: v[4],
                     center: (v[5], v[6]),
                     turns: v[7] as u8,
                     mirror: v[8] != 0.0,
                 }
-                .sane()
-            });
+                .sane())
+            };
+            // 縦横を分けていなかった版の値は、両方に使う
+            let old = view("view").unwrap_or_default();
+            let crop = |f: &str| s.floats::<4>(&k(f)).map(|c| View { crop: c, ..Default::default() }.sane().crop);
             devices.insert(
                 id.to_string(),
                 Device {
                     name: s.str(&k("name"), ""),
-                    view: v,
+                    views: [view("view.tall").unwrap_or(old), view("view.wide").unwrap_or(old)],
+                    camera: [s.get(&k("camera.tall"), false), s.get(&k("camera.wide"), false)],
+                    camera_crop: [crop("camera_crop.tall"), crop("camera_crop.wide")],
                     volume: s.get::<f32>(&k("volume"), 1.0).clamp(0.0, 1.0),
                     muted: s.0.get(&k("muted")).and_then(|v| v.parse().ok()),
                     delay_ms: s.get::<u32>(&k("delay"), 0).min(MAX_DELAY),
@@ -292,9 +310,10 @@ impl Settings {
             folder: s.str("folder", ""),
             record: s.get("record", Record::default()),
             record_auto: s.get("record_auto", false),
-            share_safe: s.get("share_safe", true),
+            stats_shared: s.get("stats_shared", false),
             tray: s.get("tray", false),
             stats: s.get("stats", false),
+            hold: s.get::<u32>("hold", 25).min(600),
             keys,
             place: s.floats::<4>("place").map(|p| p.map(|v| v as i32)),
             device_id,
@@ -330,9 +349,10 @@ impl Settings {
         s.set("folder", &self.folder);
         s.set("record", self.record.key());
         s.set("record_auto", self.record_auto);
-        s.set("share_safe", self.share_safe);
+        s.set("stats_shared", self.stats_shared);
         s.set("tray", self.tray);
         s.set("stats", self.stats);
+        s.set("hold", self.hold);
         for (a, k) in Action::ALL.iter().zip(&self.keys) {
             if *k != a.default_key() {
                 s.set(&format!("key.{}", a.key()), format!("{}+{}", k.mods, k.code));
@@ -348,10 +368,16 @@ impl Settings {
         }
         for (id, d) in &self.devices {
             let k = |f: &str| format!("device.{id}.{f}");
-            let v = &d.view;
             s.set(&k("name"), &d.name);
-            let turns = [v.crop[0], v.crop[1], v.crop[2], v.crop[3], v.zoom, v.center.0, v.center.1, v.turns as f32, v.mirror as u8 as f32];
-            s.set(&k("view"), list(&turns));
+            for (i, n) in ["tall", "wide"].iter().enumerate() {
+                let v = &d.views[i];
+                let all = [v.crop[0], v.crop[1], v.crop[2], v.crop[3], v.zoom, v.center.0, v.center.1, v.turns as f32, v.mirror as u8 as f32];
+                s.set(&k(&format!("view.{n}")), list(&all));
+                s.set(&k(&format!("camera.{n}")), d.camera[i]);
+                if let Some(c) = &d.camera_crop[i] {
+                    s.set(&k(&format!("camera_crop.{n}")), list(c));
+                }
+            }
             s.set(&k("volume"), format!("{:.3}", d.volume));
             if let Some(m) = d.muted {
                 s.set(&k("muted"), m);
@@ -393,7 +419,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut s = Settings::from_store(&Store::parse(""));
-        assert!(s.pin && s.share_safe && s.name == crate::brand::NAME && s.device_id[0] & 3 == 2);
+        assert!(s.pin && !s.stats_shared && s.name == crate::brand::NAME && s.device_id[0] & 3 == 2);
         s.name = "居間の PC=1".into();
         s.trusted.push(([7; 32], "iPad = 手元".into()));
         s.shape = Shape::Wide;
@@ -401,7 +427,9 @@ mod tests {
         s.place = Some([-1900, 30, 960, 540]);
         let d = s.device_mut("AA:BB:CC");
         d.name = "iPad".into();
-        d.view = View { crop: [0.1, 0.0, 0.2, 0.0], zoom: 1.5, center: (0.25, 0.75), turns: 3, mirror: true };
+        d.views[1] = View { crop: [0.1, 0.0, 0.2, 0.0], zoom: 1.5, center: (0.25, 0.75), turns: 3, mirror: true };
+        d.camera[0] = true;
+        d.camera_crop[0] = Some([0.0, 0.125, 0.0, 0.25]);
         d.muted = Some(true);
         d.delay_ms = 120;
         let b = Settings::from_store(&Store::parse(&s.to_store().text()));
@@ -418,7 +446,7 @@ mod tests {
         assert_eq!((s.fps, s.width, s.wipe.size, s.place), (240, 1920, crate::layout::WIPE_MAX, None));
         assert_eq!(s.name, crate::brand::NAME);
         assert!(s.trusted.is_empty() && s.key(Action::Mute) == Action::Mute.default_key());
-        let v = s.devices["a"].view;
+        let v = s.devices["a"].views[1];
         assert!(v.zoom == crate::layout::MAX_ZOOM && v.turns < 4 && v.center.0 == 0.5);
     }
 

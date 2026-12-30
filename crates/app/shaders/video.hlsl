@@ -94,6 +94,10 @@ float4 ps(V i) : SV_Target {
     return float4(rgb * a, a);
 }
 
+// 画面の部品を描いた絵を、映像の上に 1 画素ずつ重ねる。色には不透明度を掛けてある
+Texture2D<float4> flat : register(t0);
+float4 psFlat(V i) : SV_Target { return flat.Load(int3(i.pos.xy, 0)); }
+
 // ぼかした背景。小さく描いた絵を、暗くして引き伸ばす
 Texture2D<float4> small : register(t0);
 float4 psBlur(V i) : SV_Target {
@@ -105,4 +109,11 @@ float4 psBlur(V i) : SV_Target {
         n += w;
     }
     return float4(s / n * mode.y, 1);
+}
+
+// つながりが切れた映像。ぼかしておいた小さな絵を、暗くして元の絵の上に重ねる
+float4 psSoft(V i) : SV_Target {
+    float a = shape.w;
+    if (shape.z > 0) a *= saturate(0.5 - cover(i.uv, shape.z));
+    return float4(small.SampleLevel(linearClamp, i.uv, 0).rgb * mode.y * a, a);
 }

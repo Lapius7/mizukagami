@@ -38,6 +38,19 @@ pub enum Problem {
     Discovery,
 }
 
+/// 映るまでの間に待っているもの。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hint {
+    /// 端末がこの PC を見つけたが、接続はまだ来ていない。
+    Found,
+    /// 接続は来たが、端末側の準備か操作が終わっていない。
+    Reached,
+    /// PIN が合い、端末がつなぎ直すのを待っている。
+    Paired,
+    /// 映像の準備は済んだが、絵が届いていない。
+    Slow,
+}
+
 #[derive(Clone)]
 pub struct Feed {
     pub id: u32,
@@ -52,7 +65,13 @@ pub struct Feed {
     pub p95: f32,
     pub mbps: f32,
     pub audio_ms: u32,
+    /// 音声の口は開いているのに、しばらく音が届いていない。
+    pub quiet: bool,
+    /// つながりが切れてからの秒数。戻るのを待っている。
+    pub away: Option<f32>,
     pub view: View,
+    /// 「カメラの操作部を隠す」を使っている。
+    pub camera: bool,
     pub volume: f32,
     pub muted: bool,
     pub delay_ms: u32,
@@ -106,15 +125,30 @@ pub struct Model {
     pub topmost: bool,
     pub mini: bool,
     pub stats: bool,
+    pub dark: bool,
+    /// 計測表示を、画面共有にも写す。
+    pub stats_shared: bool,
+    /// 映像の上に出す物を取り込みから外せない PC。写さないために、出さない。
+    pub exposed: bool,
+    /// 映している間に、ほかの端末へ出している番号。
+    pub pin: Option<String>,
+    /// つながる途中で、いま何を待っているか。
+    pub hint: Option<Hint>,
     pub frameless: bool,
     /// 「映像の調整」を開いている送信元(主 0、副 1)。
     pub panel: Option<usize>,
+    /// 切り抜きや向きの変更を、1 つ前に戻せる。
+    pub undo: bool,
     pub keys: Vec<(Action, String)>,
 }
 
 impl Model {
     pub fn key(&self, a: Action) -> &str {
         self.keys.iter().find(|k| k.0 == a).map_or("", |k| &k.1)
+    }
+    /// つながっているのに、画面に出していない映像。
+    pub fn unseen(&self) -> Option<&Feed> {
+        self.feeds[1].as_ref().filter(|_| self.two() && (self.arrange == ArrangeKey::Single || self.arrange == ArrangeKey::Wipe && self.wipe.hidden))
     }
     pub fn two(&self) -> bool {
         self.feeds.iter().all(|f| f.is_some())
@@ -131,7 +165,14 @@ pub enum Cmd {
     Volume(usize, f32),
     Mute(usize),
     Delay(usize, u32),
-    View(usize, View),
+    /// 見せ方を変える。`true` は、ひと続きの操作の始まり。
+    View(usize, View, bool),
+    /// ひと続きの操作が終わった。覚える。
+    ViewDone,
+    Camera(usize),
+    Undo(usize),
+    /// 隠している 2 台目を見えるようにする。
+    ShowSub,
     Panel(Option<usize>),
     Disconnect(usize),
     Open(std::path::PathBuf),

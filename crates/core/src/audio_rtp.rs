@@ -22,6 +22,14 @@ pub struct Reorder {
     held: BTreeMap<i64, (u32, Vec<u8>)>,
     asked: Option<i64>,
     pub lost: u64,
+    /// 短すぎる、または長すぎるもの。
+    pub short: u64,
+    /// すでに受け取った番号。端末は同じものを 3 回ずつ送るので、普段から多い。
+    pub again: u64,
+    /// 中身がない印だけのもの。
+    pub empty: u64,
+    /// 番号が大きく飛んで、数え直した回数。
+    pub jumps: u64,
 }
 
 impl Reorder {
@@ -36,6 +44,7 @@ impl Reorder {
     /// 12 バイトの RTP 見出しを含むパケットを受け取り、再生してよいものを順に返す。
     pub fn push(&mut self, pkt: &[u8], out: &mut Vec<Out>) {
         if pkt.len() < 12 || pkt.len() > MAX_PACKET {
+            self.short += 1;
             return;
         }
         let seq = self.extend(u16::from_be_bytes([pkt[2], pkt[3]]));
@@ -43,12 +52,15 @@ impl Reorder {
         let next = *self.next.get_or_insert(seq);
         if seq - next > MAX_JUMP || next - seq > MAX_JUMP {
             self.reset();
+            self.jumps += 1;
             self.next = Some(seq);
-        } else if seq < next {
+        } else if seq < next || self.held.contains_key(&seq) {
+            self.again += 1;
             return;
         }
         let body = &pkt[12..];
         let body = if body == NO_DATA { &[][..] } else { body };
+        self.empty += body.is_empty() as u64;
         self.held.entry(seq).or_insert_with(|| (rtp, body.to_vec()));
         self.drain(out);
     }

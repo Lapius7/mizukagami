@@ -19,6 +19,9 @@ use x25519_dalek::{PublicKey, StaticSecret};
 /// 送信側の時計は、受信側と大きくずらしておく。
 pub const CLOCK_SHIFT: u64 = 12_345_678_901_234;
 
+/// 通信が途絶えたふりをする。何も送らず、何も答えない。
+pub static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn uptime() -> u64 {
     now_ns() + CLOCK_SHIFT
 }
@@ -298,6 +301,9 @@ impl Client {
                 }
                 let t2 = wall();
                 let mut r = [0u8; 32];
+                if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 r[..4].copy_from_slice(&[0x80, 0xd3, 0, 7]);
                 r[8..16].copy_from_slice(&b[24..32]);
                 r[16..24].copy_from_slice(&t2.to_be_bytes());
@@ -570,6 +576,20 @@ impl Audio {
         b[16..20].copy_from_slice(&self.rtp.to_be_bytes());
         self.started = true;
         self.ctl.send_to(&b, self.ctl_to).map(|_| ())
+    }
+    /// 番号と時刻を選び直す。端末が作り直したときの飛びや戻りを模す。
+    pub fn place(&mut self, seq: u16, rtp: u32) {
+        (self.seq, self.rtp) = (seq, rtp);
+    }
+    /// 中身のない印だけのパケット。
+    pub fn make_empty(&mut self) -> Vec<u8> {
+        let mut p = vec![0x80, 0x60];
+        p.extend_from_slice(&self.seq.to_be_bytes());
+        p.extend_from_slice(&self.rtp.to_be_bytes());
+        p.extend_from_slice(&[0, 0, 0, 0, 0x00, 0x68, 0x34, 0x00]);
+        self.seq = self.seq.wrapping_add(1);
+        self.rtp = self.rtp.wrapping_add(self.spf);
+        p
     }
     /// 1 フレーム分のパケットを作る。送るかどうかは呼び出し側が決める。
     pub fn make(&mut self, unit: &[u8]) -> Vec<u8> {

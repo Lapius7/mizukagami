@@ -26,7 +26,10 @@ pub fn feed(name: &str, size: (u32, u32), codec: &'static str) -> Feed {
         p95: 4.6,
         mbps: 18.4,
         audio_ms: 42,
+        quiet: false,
+        away: None,
         view: View::default(),
+        camera: false,
         volume: 0.8,
         muted: false,
         delay_ms: 0,
@@ -56,8 +59,14 @@ pub fn model(ja: bool) -> Model {
         topmost: false,
         mini: false,
         stats: false,
+        stats_shared: false,
+        exposed: false,
+        pin: None,
+        dark: false,
+        hint: None,
         frameless: false,
         panel: None,
+        undo: false,
         keys,
     }
 }
@@ -98,6 +107,7 @@ pub fn overlay(gpu: &Arc<Gpu>, dir: &Path, s: Shot) {
     let mut ui = Ui::new(p, s.theme);
     let mut o = Overlay::new();
     let mut m = s.model;
+    m.dark = s.theme.dark;
     let (w, h) = (px.0 as f32, px.1 as f32);
     let sz = |f: &Option<Feed>| f.as_ref().map(|f| f.view.size(f.size.0 as f32, f.size.1 as f32));
     let (a, b) = compose(w, h, m.arrange.into(), sz(&m.feeds[0]), sz(&m.feeds[1]), &m.wipe);
@@ -108,6 +118,7 @@ pub fn overlay(gpu: &Arc<Gpu>, dir: &Path, s: Shot) {
     }
     let mut now = 1000.0;
     let mut frame = |ui: &mut Ui, now: f64| {
+        o.begin(ui, &m, now);
         ui.begin(now);
         let r = ui.paint(rgb(0x000000), 0, |ui| {
             let k = ui.p.scale;
@@ -116,7 +127,11 @@ pub fn overlay(gpu: &Arc<Gpu>, dir: &Path, s: Shot) {
                     fake(&ui.p, Rect::new(r.x / k, r.y / k, r.w / k, r.h / k), c);
                 }
             }
-            o.draw(ui, &m, &s.theme)
+            // 実際には 2 つの窓に分かれる。ここでは重ねて 1 枚にする
+            if o.page_wanted(&m) {
+                o.page(ui, &m, &s.theme);
+            }
+            o.over(ui, &m)
         });
         if let Err(e) = r {
             crate::util::log(format!("draw: {:08x}", e.code().0));
@@ -203,6 +218,11 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path) {
     go("pin-light", std, 1.0, LIGHT, with(true, &|m| m.phase = Phase::Pin("4827".into())), none());
     go("pin-dark-en", std, 1.0, DARK, with(false, &|m| m.phase = Phase::Pin("4827".into())), none());
     go("connecting", std, 1.0, LIGHT, with(true, &|m| m.phase = Phase::Connecting("iPhone".into())), none());
+    for (n, h) in [("found", Hint::Found), ("reached", Hint::Reached), ("paired", Hint::Paired)] {
+        go(&format!("hint-{n}"), std, 1.0, LIGHT, with(true, &|m| m.hint = Some(h)), none());
+        go(&format!("hint-{n}-en"), std, 1.0, DARK, with(false, &|m| m.hint = Some(h)), none());
+    }
+    go("hint-slow", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.hint = Some(Hint::Slow); }), none());
     go("lost", std, 1.0, DARK, with(true, &|m| m.toasts = vec![Toast { id: 1, text: "iPhone との通信が途切れました".into(), tone: Tone::Bad, action: None, until: 1e9 }]), none());
     let one = |m: &mut Model| {
         m.phase = Phase::Live;
@@ -214,14 +234,36 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path) {
     };
     go("live-idle", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), none());
     go("live-bar", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), hover(500.0, 200.0));
+    go("live-quiet", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0].as_mut().unwrap().quiet = true; }), hover(500.0, 200.0));
     go("live-bar-hover", (1120.0, 518.0), 1.5, LIGHT, with(true, &one), hover(590.0, 480.0));
     go("live-rec-stats", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.stats = true; m.rec = Some(Recording { secs: 754, waiting: false }); m.toasts = vec![Toast { id: 1, text: "静止画を保存しました".into(), tone: Tone::Good, action: Some(("フォルダーを開く".into(), Cmd::Close)), until: 1e9 }]; }), hover(500.0, 200.0));
     go("live-portrait", (390.0, 844.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0] = Some(feed("iPhone", (1180, 2556), "H.265")); }), hover(200.0, 300.0));
     go("live-mini", (320.0, 180.0), 1.0, LIGHT, with(true, &one), hover(150.0, 60.0));
     go("two-wipe", (1120.0, 630.0), 1.0, LIGHT, with(true, &two), hover(1020.0, 520.0));
     go("two-side", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.arrange = ArrangeKey::Side; m.stats = true; }), hover(500.0, 200.0));
-    go("panel", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.panel = Some(0); m.feeds[0].as_mut().unwrap().view = View { crop: [0.1, 0.05, 0.12, 0.0], zoom: 1.4, ..View::default() }; }), hover(930.0, 300.0));
-    go("panel-en-tall", (1120.0, 760.0), 1.0, LIGHT, with(false, &|m| { one(m); m.panel = Some(0); }), hover(930.0, 300.0));
+    let cam = |m: &mut Model| {
+        let f = m.feeds[1].as_mut().unwrap();
+        f.view = View::default().with_source_crop(receiver_core::layout::camera_crop(0));
+        f.camera = true;
+        m.undo = true;
+    };
+    go("two-wipe-cut", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); cam(m); }), hover(1020.0, 520.0));
+    go("two-hidden", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.wipe.hidden = true; m.toasts = vec![Toast { id: 1, text: "小さい映像を隠しました。下の操作部からも戻せます".into(), tone: Tone::Info, action: Some(("元に戻す".into(), Cmd::ShowSub)), until: 1e9 }]; }), hover(500.0, 200.0));
+    go("two-away", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.feeds.iter_mut().flatten().for_each(|f| f.away = Some(8.0)); }), none());
+    go("one-away-en", (520.0, 300.0), 1.0, LIGHT, with(false, &|m| { one(m); m.feeds[0].as_mut().unwrap().away = Some(8.0); }), none());
+    go("two-pin", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.pin = Some("4827".into()); }), hover(500.0, 300.0));
+    go("pin-small", (420.0, 620.0), 1.0, LIGHT, with(true, &|m| m.phase = Phase::Pin("4827".into())), none());
+    go("two-hidden-small", (460.0, 345.0), 1.0, LIGHT, with(true, &|m| { two(m); m.wipe.hidden = true; }), hover(200.0, 150.0));
+    let menu = |x: f32, y: f32| -> Vec<(f64, Box<dyn Fn(&mut Input)>)> {
+        vec![(50.0, Box::new(at(x, y))), (50.0, Box::new(move |i| { at(x, y)(i); i.pressed = true; i.down = true; })), (50.0, Box::new(|i| { i.released = true; i.down = false; })), (50.0, Box::new(at(x, y - 90.0)))]
+    };
+    go("menu-small", (460.0, 345.0), 1.0, LIGHT, with(true, &|m| { two(m); m.wipe.hidden = true; }), menu(372.0, 304.0));
+    go("menu-mini", (320.0, 180.0), 1.0, LIGHT, with(true, &two), menu(240.0, 140.0));
+    go("panel-sub", (1120.0, 740.0), 1.0, LIGHT, with(true, &|m| { two(m); cam(m); m.panel = Some(1); }), hover(156.0, 260.0));
+    go("panel-main", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.panel = Some(0); m.feeds[0].as_mut().unwrap().view.crop = [0.1, 0.05, 0.12, 0.0]; m.wipe.x = 0.0; }), hover(700.0, 300.0));
+    go("panel-en-one", (1120.0, 518.0), 1.25, LIGHT, with(false, &|m| { one(m); m.panel = Some(0); }), hover(930.0, 300.0));
+    go("panel-narrow", (390.0, 844.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0] = Some(feed("iPhone", (996, 2160), "H.265")); m.feeds[0].as_mut().unwrap().view.crop = [0.0, 0.13, 0.0, 0.335]; m.panel = Some(0); }), hover(200.0, 300.0));
+    go("panel-keys", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0].as_mut().unwrap().view.crop = [0.1, 0.1, 0.1, 0.1]; m.panel = Some(0); }), vec![(50.0, Box::new(at(300.0, 300.0))), (50.0, Box::new(|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }]))]);
     let big = (880.0, 640.0);
     for p in PAGES {
         prefs(gpu, dir, &format!("set-{p:?}-light").to_lowercase(), p, true, LIGHT, big, 1.0, |_| {}, &[]);

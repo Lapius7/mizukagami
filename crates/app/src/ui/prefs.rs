@@ -92,6 +92,8 @@ pub fn action_name(a: Action, w: Words) -> &'static str {
         Action::Arrange => w.t("2台の並べ方を変える", "Change layout"),
         Action::Stats => w.t("計測を表示", "Show statistics"),
         Action::Settings => w.t("設定", "Settings"),
+        Action::Crop => w.t("切り抜きと向き", "Crop and rotate"),
+        Action::Camera => w.t("カメラの操作部を隠す", "Hide camera controls"),
     }
 }
 
@@ -447,12 +449,12 @@ impl Prefs {
         r.first = false;
         let q = r.row(
             ui,
-            w.t("操作部や通知を共有に写さない", "Hide controls from the share"),
+            w.t("計測の表示を共有にも写す", "Show statistics in shares"),
             w.t("画面全体を共有しても、番号・受信名・計測・設定は相手に見えません", "Codes, names, statistics and settings stay private even when sharing the whole screen"),
             60.0,
         );
-        if ui.toggle("safe", q, s.share_safe) {
-            s.share_safe = !s.share_safe;
+        if ui.toggle("safe", q, s.stats_shared) {
+            s.stats_shared = !s.stats_shared;
         }
         r.say(
             ui,

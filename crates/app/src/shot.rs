@@ -25,11 +25,10 @@ pub struct Image {
 /// 画面の合成結果を、主画面の映像が元の大きさになる倍率で撮る。
 pub fn take(gpu: &Gpu, scene: &Scene) -> Result<Image> {
     let frames = scene.frames();
-    let sizes = scene.sizes(&frames);
     let (cw, ch) = (scene.size.0 as f32, scene.size.1 as f32);
-    let i = sizes.iter().position(|s| s.is_some()).ok_or(E_FAIL)?;
-    let rects = scene.layers(&frames, (cw, ch), |r| r.map(|r| r.map(|r| (r, 1.0))));
-    let scale = sizes[i].unwrap().1 / rects.first().ok_or(E_FAIL)?.rect.h.max(1.0);
+    let rects = scene.layers(&frames, scene.views(&frames), [None, None], (cw, ch), |r| r.map(|r| r.map(|r| (r, 1.0))));
+    let l = rects.first().ok_or(E_FAIL)?;
+    let scale = l.view.size(l.frame.info.width as f32, l.frame.info.height as f32).1 / l.rect.h.max(1.0);
     let scale = scale.min(8192.0 / cw.max(ch));
     let (w, h) = ((cw * scale).round().max(1.0) as u32, (ch * scale).round().max(1.0) as u32);
     let t = gpu.target(w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?;

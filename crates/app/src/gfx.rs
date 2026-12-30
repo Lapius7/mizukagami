@@ -151,6 +151,12 @@ pub struct Target {
     pub h: u32,
 }
 
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Target({}x{})", self.w, self.h)
+    }
+}
+
 unsafe impl Send for Target {}
 unsafe impl Sync for Target {}
 
@@ -177,6 +183,8 @@ pub struct Layer<'a> {
     pub radius: f32,
     pub alpha: f32,
     pub edge: Option<([f32; 3], f32)>,
+    /// 重ねるぼかした絵と、その濃さ。
+    pub soft: Option<(&'a Target, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -191,6 +199,8 @@ pub struct Compositor {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     blur: ID3D11PixelShader,
+    flat: ID3D11PixelShader,
+    soft: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     blend: ID3D11BlendState,
@@ -226,10 +236,12 @@ impl Compositor {
     pub fn new(gpu: &Gpu) -> Result<Compositor> {
         unsafe {
             let d = &gpu.dev;
-            let (mut vs, mut ps, mut blur, mut sampler, mut constants, mut blend) = (None, None, None, None, None, None);
+            let (mut vs, mut ps, mut blur, mut flat, mut soft, mut sampler, mut constants, mut blend) = (None, None, None, None, None, None, None, None);
             d.CreateVertexShader(include_bytes!("../shaders/vs.cso"), None, Some(&mut vs))?;
             d.CreatePixelShader(include_bytes!("../shaders/ps.cso"), None, Some(&mut ps))?;
             d.CreatePixelShader(include_bytes!("../shaders/blur.cso"), None, Some(&mut blur))?;
+            d.CreatePixelShader(include_bytes!("../shaders/flat.cso"), None, Some(&mut flat))?;
+            d.CreatePixelShader(include_bytes!("../shaders/soft.cso"), None, Some(&mut soft))?;
             let s = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -262,6 +274,8 @@ impl Compositor {
                 vs: vs.unwrap(),
                 ps: ps.unwrap(),
                 blur: blur.unwrap(),
+                flat: flat.unwrap(),
+                soft: soft.unwrap(),
                 sampler: sampler.unwrap(),
                 constants: constants.unwrap(),
                 blend: blend.unwrap(),
@@ -308,8 +322,8 @@ impl Compositor {
         }
     }
 
-    /// 背景を塗り、`layers` を下から順に重ねる。
-    pub fn draw(&self, gpu: &Gpu, rtv: &ID3D11RenderTargetView, w: f32, h: f32, back: Backdrop, layers: &[Layer]) {
+    /// 背景を塗り、`layers` を下から順に重ねる。最後に、画面の部品の絵 `over` を載せる。
+    pub fn draw(&self, gpu: &Gpu, rtv: &ID3D11RenderTargetView, w: f32, h: f32, back: Backdrop, layers: &[Layer], over: Option<&Target>) {
         let _g = gpu.draw.lock().unwrap();
         let c = &gpu.ctx;
         unsafe {
@@ -333,11 +347,47 @@ impl Compositor {
                 c.PSSetShader(&self.ps, None);
             }
             for l in layers.iter().filter(|l| l.rect.w > 0.0 && l.rect.h > 0.0 && l.alpha > 0.0) {
-                self.draw_one(c, &Self::constants(l, w, h), &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
+                let k = Self::constants(l, w, h);
+                self.draw_one(c, &k, &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
+                if let Some((t, a)) = l.soft.filter(|s| s.1 > 0.0) {
+                    c.PSSetShader(&self.soft, None);
+                    let k = Constants { shape: [l.rect.w, l.rect.h, l.radius, l.alpha * a], mode: [0.0, 0.5, 0.0, 0.0], ..k };
+                    self.draw_one(c, &k, &[Some(t.srv.clone())]);
+                    c.PSSetShader(&self.ps, None);
+                }
+            }
+            if let Some(t) = over {
+                c.PSSetShader(&self.flat, None);
+                self.draw_one(c, &full(), &[Some(t.srv.clone())]);
             }
             c.PSSetShaderResources(0, Some(&[None, None]));
             c.OMSetRenderTargets(Some(&[None]), None);
         }
+    }
+
+    /// 切り抜いた後の絵を小さく描き、縦横にぼかす。
+    pub fn soften(&self, gpu: &Gpu, frame: &Frame, view: View) -> Result<Target> {
+        let (w, h) = view.size(frame.info.width as f32, frame.info.height as f32);
+        let s = 240.0 / w.max(h);
+        let (w, h) = ((w * s).round().max(8.0), (h * s).round().max(8.0));
+        let make = || gpu.target(w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let (a, b) = (make()?, make()?);
+        let _g = gpu.draw.lock().unwrap();
+        let c = &gpu.ctx;
+        unsafe {
+            self.begin(c, &a.rtv, w, h);
+            let l = Layer { frame, view, rect: Rect::new(0.0, 0.0, w, h), radius: 0.0, alpha: 1.0, edge: None, soft: None };
+            self.draw_one(c, &Self::constants(&l, w, h), &[Some(frame.y.clone()), Some(frame.c.clone())]);
+            for (from, to, dx, dy) in [(&a, &b, 1.0 / w, 0.0), (&b, &a, 0.0, 1.0 / h)] {
+                c.PSSetShaderResources(0, Some(&[None, None]));
+                self.begin(c, &to.rtv, w, h);
+                c.PSSetShader(&self.blur, None);
+                self.draw_one(c, &Constants { mode: [0.0, 1.0, dx, dy], ..full() }, &[Some(from.srv.clone())]);
+            }
+            c.PSSetShaderResources(0, Some(&[None, None]));
+            c.OMSetRenderTargets(Some(&[None]), None);
+        }
+        Ok(a)
     }
 
     /// 主画面の絵を小さく描き、横にぼかしておく。縦は仕上げの描画でぼかす。
@@ -346,7 +396,7 @@ impl Compositor {
         let (sw, sh) = l.view.size(l.frame.info.width as f32, l.frame.info.height as f32);
         let s = (w / sw).max(h / sh);
         let r = Rect::new((w - sw * s) / 2.0, (h - sh * s) / 2.0, sw * s, sh * s);
-        let l = Layer { frame: l.frame, view: l.view, rect: r, radius: 0.0, alpha: 1.0, edge: None };
+        let l = Layer { frame: l.frame, view: l.view, rect: r, radius: 0.0, alpha: 1.0, edge: None, soft: None };
         self.begin(c, &self.small[0].rtv, w, h);
         self.draw_one(c, &Self::constants(&l, w, h), &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
         c.PSSetShaderResources(0, Some(&[None, None]));
