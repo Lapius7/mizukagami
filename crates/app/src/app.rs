@@ -666,6 +666,8 @@ pub struct App {
     photo: (String, Option<Arc<crate::gfx::Target>>),
     /// つなぎ直しが要る設定が変わった。映していなければすぐ、映していれば終わってから始め直す。
     relink: bool,
+    /// 試験で、前に書き出した設定。
+    dumped: String,
     levels_at: f64,
     listen_at: f64,
     half: Option<u16>,
@@ -1015,6 +1017,7 @@ pub fn run(o: Opts) {
             videos: crate::side::videos(),
             photo: Default::default(),
             relink: false,
+            dumped: String::new(),
             levels_at: 0.0,
             listen_at: 0.0,
             half: None,
@@ -2646,6 +2649,21 @@ impl App {
             "close" => self.close(),
             "tray" => self.appear(true),
             "write" => self.write(),
+            // 前に見たときから変わった設定だけを記録に出す
+            "dump" => {
+                let now = self.set.to_store().text();
+                let old: std::collections::HashSet<&str> = self.dumped.lines().collect();
+                let d: Vec<&str> = now.lines().filter(|l| !old.contains(l) && !l.starts_with("trusted.") && !l.starts_with("seed") && !l.starts_with("id=")).collect();
+                log(format!("dump {}: {}", p.next().unwrap_or(""), d.join(" | ")));
+                self.dumped = now;
+            }
+            "drag" => {
+                let to = |k: i32| l(&[n[0] + (n[2] - n[0]) * k / 4, n[1] + (n[3] - n[1]) * k / 4]);
+                send(WM_MOUSEMOVE, to(0));
+                send(WM_LBUTTONDOWN, to(0));
+                (1..=4).for_each(|k| send(WM_MOUSEMOVE, to(k)));
+                send(WM_LBUTTONUP, to(4));
+            }
             "move" => send(WM_MOUSEMOVE, l(&n)),
             "click" => {
                 send(WM_MOUSEMOVE, l(&n));

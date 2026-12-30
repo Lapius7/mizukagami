@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 pub const WIDTH: f32 = 348.0;
 const HEAD: f32 = 96.0;
-const TABS: [Tab; 6] = [Tab::Video, Tab::Layout, Tab::Profiles, Tab::Sound, Tab::Capture, Tab::Status];
+pub const TABS: [Tab; 6] = [Tab::Video, Tab::Layout, Tab::Profiles, Tab::Sound, Tab::Capture, Tab::Status];
 
 /// 必要になった、映像の小さな絵。(端末、切り抜く前か、幅、高さ)
 pub type Want = (usize, bool, u32, u32);
@@ -22,7 +22,7 @@ pub struct Deck {
     pub who: usize,
     pub find: Option<Edit>,
     query: String,
-    open: HashMap<&'static str, bool>,
+    pub open: HashMap<&'static str, bool>,
     scroll: HashMap<u32, f32>,
     max: f32,
     name: Option<Edit>,
@@ -405,7 +405,7 @@ impl Deck {
         if l.finding() {
             return (true, false);
         }
-        let open = self.open.get(key).copied().unwrap_or(first);
+        let open = self.open.get(key).or(self.open.get("*")).copied().unwrap_or(first);
         let r = Rect::new(l.x, l.y + 6.0, l.w, 34.0);
         let k = id(("section", key));
         let bar = Rect::new(r.x - 6.0, r.y, r.w + 12.0 - if changed { 40.0 } else { 0.0 }, r.h);

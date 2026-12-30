@@ -1,6 +1,6 @@
 //! 画面の確認用。窓を出さず、いろいろな状態を PNG に書き出す。
 
-use super::deck::{Deck, WIDTH};
+use super::deck::{Deck, TABS, WIDTH};
 use super::kit::*;
 use super::model::*;
 use super::overlay::Overlay;
@@ -275,6 +275,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     match only {
         "deck" => return decks(gpu, dir),
         "prefs" => return pages(gpu, dir),
+        "walk-deck" | "walk-set" => return walk(gpu, dir, only == "walk-deck"),
         _ => {}
     }
     let std = (1120.0, 630.0);
@@ -442,4 +443,139 @@ pub fn icons(gpu: &Arc<Gpu>, dir: &Path) {
         let (_, _, px) = p.read(p.image().unwrap()).unwrap();
         let _ = std::fs::write(dir.join(format!("{n}.bgra")), px);
     }
+}
+
+/// すべての部品をキーボードだけで巡り、何が変わるかを書き出す。何も起きない部品を見つける。
+fn walk(gpu: &Arc<Gpu>, dir: &Path, panel: bool) {
+    type Shot = (String, String);
+    let key = |c: u16| vec![Press { code: c, mods: 0 }];
+    let tries: [(&str, Vec<(Vec<Press>, &str)>); 9] = [
+        ("Enter", vec![(key(VK_RETURN), "")]),
+        ("Right", vec![(key(VK_RIGHT), "")]),
+        ("Left", vec![(key(VK_LEFT), "")]),
+        ("type 7", vec![(vec![Press { code: b'A' as u16, mods: 1 }], ""), (vec![], "7"), (key(VK_RETURN), "")]),
+        ("Enter Down Enter", vec![(key(VK_RETURN), ""), (key(VK_DOWN), ""), (key(VK_RETURN), "")]),
+        ("Enter 77", vec![(key(VK_RETURN), ""), (vec![], "77"), (key(VK_RETURN), "")]),
+        ("Alt+Down", vec![(vec![Press { code: VK_DOWN, mods: 2 }], "")]),
+        ("type 123456", vec![(vec![Press { code: b'A' as u16, mods: 1 }], ""), (vec![], "123456"), (key(VK_RETURN), "")]),
+        ("Enter F6", vec![(key(VK_RETURN), ""), (key(0x75), "")]),
+    ];
+    let mut out = String::new();
+    let mut go = |name: String, ui: &mut Ui, run: &mut dyn FnMut(&mut Ui, usize, bool) -> Shot| {
+        let mut now = 1000.0;
+        let mut frame = |ui: &mut Ui, keys: Vec<Press>, text: &str, now: &mut f64, run: &mut dyn FnMut(&mut Ui, usize, bool) -> Shot, first: bool| {
+            ui.input.keys = keys;
+            ui.input.text = text.into();
+            ui.begin(*now);
+            let r = run(ui, 0, first);
+            ui.end_input();
+            *now += 300.0;
+            r
+        };
+        frame(ui, vec![], "", &mut now, run, true);
+        frame(ui, vec![], "", &mut now, run, false);
+        let stops = ui.stops();
+        let mut dead = 0;
+        for (k, r) in &stops {
+            let mut found = None;
+            for (n, steps) in &tries {
+                (ui.focus, ui.ring, ui.popup, ui.popup_result) = (0, true, None, None);
+                ui.input = Input::default();
+                frame(ui, vec![], "", &mut now, run, true);
+                let base = frame(ui, vec![], "", &mut now, run, false);
+                (ui.focus, ui.ring) = (*k, true);
+                let mut acts = String::new();
+                let mut last = base.clone();
+                for (keys, text) in steps {
+                    last = frame(ui, keys.clone(), text, &mut now, run, false);
+                    acts += &last.1;
+                }
+                let e = frame(ui, vec![], "", &mut now, run, false);
+                acts += &e.1;
+                last.0 = e.0;
+                let old: Vec<&str> = base.0.lines().collect();
+                let mut d: Vec<&str> = last.0.lines().filter(|l| !old.contains(l)).collect();
+                if d.is_empty() && last.0.lines().count() < old.len() {
+                    d.push("line removed");
+                }
+                if !d.is_empty() || !acts.is_empty() {
+                    found = Some(format!("{n}: {} {acts}", d.join(" | ")));
+                    break;
+                }
+            }
+            dead += found.is_none() as usize;
+            out += &format!("{name} {:4.0},{:4.0} {:3.0}x{:2.0}  {}\n", r.x, r.y, r.w, r.h, found.unwrap_or("DEAD".into()));
+        }
+        out += &format!("{name}: {} stops, {dead} dead\n", stops.len());
+    };
+    for (t, two) in TABS.iter().flat_map(|t| [(*t, true), (*t, false)]).chain([(Tab::Bar, true)]).filter(|_| panel) {
+        let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (400, 3000), 1.0).unwrap(), LIGHT);
+        let mut s = Settings::from_store(&Store::parse(""));
+        let mut m = model(true);
+        m.phase = Phase::Live;
+        m.feeds = [Some(feed("iPad", (2732, 2048), "H.265")), two.then(|| Feed { id: 2, ..feed("iPhone", (1180, 2556), "H.264") })];
+        m.replay = Some((30, 9 << 20));
+        m.saved = vec!["a.mp4".into()];
+        m.undo = true;
+        m.outputs.push(("x".into(), "Speaker".into()));
+        looks(&mut m, &mut s);
+        m.profiles = s.profiles.iter().map(|p| (p.id, p.name.clone())).collect();
+        m.changed = two;
+        s.tab = t;
+        s.replay = 30;
+        s.wipe = Wipe { x: 0.4, y: 0.4, size: 0.2, hidden: false };
+        (s.shape, s.back_color, s.stats_corner) = (Shape::Wide, 0x123456, Corner::BottomLeft);
+        s.bar.swap(0, 1);
+        s.styles.iter_mut().for_each(|s| s.edge = 0.3);
+        for f in m.feeds.iter_mut().flatten() {
+            (f.view.zoom, f.view.crop) = (1.5, [0.1; 4]);
+            s.device_mut(&f.dev).tone[0] = 0.2;
+        }
+        let first = s.clone();
+        let mut d = Deck::new();
+        go(format!("deck {} {}", t.key(), if two { "two" } else { "one" }), &mut ui, &mut |ui, _, reset| {
+            if reset {
+                (s, d) = (first.clone(), Deck::new());
+                d.open.insert("*", true);
+            }
+            let mut c = vec![];
+            let _ = ui.paint(LIGHT.paper, 0, |ui| d.draw(ui, &m, &mut s, Rect::new(0.0, 0.0, 400.0, 3000.0), &mut c));
+            let mut open: Vec<_> = d.open.iter().map(|o| format!("open {o:?}")).collect();
+            open.sort();
+            (format!("{}\nwho {}\nfind {}\n{}", s.to_store().text(), d.who, d.find.as_ref().map_or(String::new(), |f| f.string()), open.join("\n")), c.iter().map(|c| format!("[{c:?}]")).collect())
+        });
+    }
+    let c = Choices {
+        adapters: vec![(String::new(), "auto".into()), ("a".into(), "a".into())],
+        outputs: vec![(String::new(), "auto".into()), ("a".into(), "a".into())],
+        gpus: vec![(String::new(), "auto".into()), ("a".into(), "a".into())],
+        monitors: vec![(String::new(), "auto".into()), ("a".into(), "a".into())],
+        hevc: true,
+        folder: "D:\\Videos".into(),
+        port: 7000,
+        autostart: false,
+        busy: true,
+        seen: false,
+    };
+    for p in PAGES.into_iter().filter(|_| !panel) {
+        let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (920, 3000), 1.0).unwrap(), LIGHT);
+        let mut s = Settings::from_store(&Store::parse(""));
+        s.quality = Quality::Custom;
+        s.trusted.push(([1; 32], "iPhone".into()));
+        (s.master, s.wipe.size, s.back_color, s.hold, s.stats, s.shot_each, s.reduce_motion) = (0.5, 0.5, 0x123456, 60, true, true, true);
+        s.keys[0] = Key { code: 0x76, mods: 0 };
+        looks(&mut model(true), &mut s);
+        let first = s.clone();
+        let mut d = Prefs::new();
+        go(format!("set {p:?}"), &mut ui, &mut |ui, _, reset| {
+            if reset {
+                (s, d) = (first.clone(), Prefs::new());
+                d.page = p;
+            }
+            let _ = ui.paint(LIGHT.paper, 0, |ui| d.draw(ui, Words(true), &mut s, &c));
+            let a: String = d.asks.drain(..).map(|a| format!("[{a:?}]")).collect();
+            (format!("{}\npage {:?}\nfind {}", s.to_store().text(), d.page, d.find.as_ref().map_or(String::new(), |f| f.string())), a)
+        });
+    }
+    let _ = std::fs::write(dir.join(if panel { "walk-deck.txt" } else { "walk-set.txt" }), out);
 }

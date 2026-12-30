@@ -439,9 +439,9 @@ impl Ui {
     pub fn focus_at(&self) -> Option<(usize, Rect)> {
         self.last_order.iter().position(|o| o.0 == self.focus).map(|i| (i, self.last_order[i].1))
     }
-    /// 選択中の部品の場所。画面外なら見える所まで送るのに使う。
-    pub fn focus_rect(&self) -> Option<Rect> {
-        self.last_order.iter().find(|o| o.0 == self.focus).map(|o| o.1)
+    /// Tab で巡る部品の並び。点検に使う。
+    pub fn stops(&self) -> Vec<(Id, Rect)> {
+        self.last_order.clone()
     }
 
     /// 目標へ滑らかに近づく値。`ms` はおおよその長さ。
@@ -712,7 +712,7 @@ impl Ui {
         let pad = 8.0;
         let wide = (r.w - pad * 2.0).max(1.0);
         let pos = |v: f32| r.x + pad + wide * ((v - g.lo) / (g.hi - g.lo)).clamp(0.0, 1.0);
-        if self.active == k && self.input.down {
+        if self.active == k && (self.input.down || self.input.pressed || self.input.released) {
             let mut x = g.lo + (self.input.at.0 - r.x - pad) / wide * (g.hi - g.lo);
             // 初めの値の近くでは吸い付く
             if (pos(x) - pos(g.def)).abs() < 4.0 {
