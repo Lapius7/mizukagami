@@ -12,5 +12,5 @@ case $1 in
   put) mkdir -p "$tmp"; for e in receiver test-sender probe; do [ -f "$bin/$e.exe" ] && /bin/cp -f "$bin/$e.exe" "$tmp/"; done
        shift; for f in "$@"; do /bin/cp -f "$f" "$tmp/"; done ;;
   dir) echo "$tmp" ;;
-  run) shift; cd "$tmp"; e=$1; shift; "./$e" "$@" </dev/null ;;
+  run) shift; "$root/scripts/idle.sh" || exit 75; cd "$tmp"; e=$1; shift; "./$e" "$@" </dev/null ;;
 esac

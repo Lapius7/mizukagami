@@ -4,6 +4,7 @@
 # 記録と PNG は target/app/<作業名>/ に写す。音は出さず、127.0.0.1 だけで待つ。
 root="$(cd "$(dirname "$0")/.." && pwd)"
 d="$("$root/scripts/win.sh" dir)"; cd "$d" || exit 1
+"$root/scripts/idle.sh" || exit 75
 name=$1 secs=$2 act=$3; shift 3
 port=$((7200 + RANDOM % 600))
 [ -n "$KEEP" ] || rm -rf "$d/app-$name"
