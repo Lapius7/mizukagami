@@ -4,7 +4,7 @@ use crate::gfx::{Gpu, Target};
 use receiver_core::layout::Rect;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use windows::core::{Interface, Result, BOOL, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -88,7 +88,7 @@ enum Surface {
 }
 
 pub struct Painter {
-    held: Option<MutexGuard<'static, ()>>,
+    t: u64,
     gpu: Arc<Gpu>,
     pub dc: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
@@ -99,6 +99,7 @@ pub struct Painter {
     pub scale: f32,
     family: HSTRING,
     icons: HSTRING,
+    japanese: Option<IDWriteFontFallback>,
     formats: RefCell<HashMap<(u32, i32, u8), IDWriteTextFormat>>,
     round: ID2D1StrokeStyle,
 }
@@ -138,9 +139,8 @@ impl Painter {
     pub fn new(gpu: &Arc<Gpu>, kind: Kind, size: (u32, u32), scale: f32) -> Result<Painter> {
         let size = (size.0.max(8), size.1.max(8));
         unsafe {
-            let _g = gpu.draw.lock().unwrap();
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dxgi: IDXGIDevice = gpu.dev.cast()?;
+            let dxgi: IDXGIDevice = gpu.side.cast()?;
             let dc = factory.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetUnitMode(D2D1_UNIT_MODE_DIPS);
             // 透ける面では、色のにじみが出ない灰色の滑らかさに揃える
@@ -151,7 +151,7 @@ impl Painter {
             let surface = match kind {
                 Kind::Layered(h) => {
                     let d = chain_desc(size, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_SCALING_STRETCH);
-                    let chain = f2()?.CreateSwapChainForComposition(&gpu.dev, &d, None)?;
+                    let chain = f2()?.CreateSwapChainForComposition(&gpu.side, &d, None)?;
                     let dev: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
                     let target = dev.CreateTargetForHwnd(h, true)?;
                     let visual = dev.CreateVisual()?;
@@ -163,11 +163,11 @@ impl Painter {
                 Kind::Window(h) => {
                     let d = chain_desc(size, DXGI_ALPHA_MODE_IGNORE, DXGI_SCALING_NONE);
                     let f = f2()?;
-                    let chain = f.CreateSwapChainForHwnd(&gpu.dev, h, &d, None, None)?;
+                    let chain = f.CreateSwapChainForHwnd(&gpu.side, h, &d, None, None)?;
                     let _ = f.MakeWindowAssociation(h, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
                     Surface::Window { chain }
                 }
-                Kind::Image => Surface::Image(Arc::new(gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?)),
+                Kind::Image => Surface::Image(Arc::new(gpu.shared(size.0, size.1)?)),
             };
             let mut fonts = None;
             dw.GetSystemFontCollection(&mut fonts, false)?;
@@ -178,6 +178,19 @@ impl Painter {
             let pick = |a: &str, b: &str| HSTRING::from(if has(a) { a } else { b });
             let family = pick("Segoe UI Variable Text", "Segoe UI");
             let icons = pick("Segoe Fluent Icons", "Segoe MDL2 Assets");
+            // 画面用の和文書体はかなの幅が狭い。字幅の揃った書体に差し替える
+            let japanese = (|| -> Result<IDWriteFontFallback> {
+                let f: IDWriteFactory2 = dw.cast()?;
+                let b = f.CreateFontFallbackBuilder()?;
+                let r = |first, last| DWRITE_UNICODE_RANGE { first, last };
+                let ranges = [r(0x3000, 0x30ff), r(0x31f0, 0x31ff), r(0x3400, 0x9fff), r(0xf900, 0xfaff), r(0xff00, 0xffef)];
+                let names = ["Noto Sans JP", "Yu Gothic", "BIZ UDGothic", "Meiryo"].map(HSTRING::from);
+                let ptrs = names.each_ref().map(|n| n.as_ptr());
+                b.AddMapping(&ranges, &ptrs, None, None, None, 0.96)?;
+                b.AddMappings(&f.GetSystemFontFallback()?)?;
+                b.CreateFontFallback()
+            })()
+            .ok();
             let round = factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES1 {
                     startCap: D2D1_CAP_STYLE_ROUND,
@@ -192,7 +205,7 @@ impl Painter {
                 None,
             )?;
             Ok(Painter {
-                held: None,
+                t: 0,
                 gpu: gpu.clone(),
                 dc,
                 brush,
@@ -203,6 +216,7 @@ impl Painter {
                 scale,
                 family,
                 icons,
+                japanese,
                 formats: RefCell::default(),
                 round: round.into(),
             })
@@ -215,7 +229,6 @@ impl Painter {
         if size == self.size {
             return Ok(());
         }
-        let _g = self.gpu.draw.lock().unwrap();
         self.size = size;
         unsafe {
             self.dc.SetTarget(None);
@@ -224,7 +237,7 @@ impl Painter {
                     chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
                 }
                 Surface::Image(t) => {
-                    *t = Arc::new(self.gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?);
+                    *t = Arc::new(self.gpu.shared(size.0, size.1)?);
                     Ok(())
                 }
             }
@@ -236,14 +249,13 @@ impl Painter {
         (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale)
     }
 
-    /// 描き始める。`close` までの間は、映像側の描画を待たせる。
+    /// 描き始める。
     pub fn open(&mut self, clear: Color) -> Result<()> {
-        // 鍵は close で必ず返す。Painter と同じ Gpu を指すので、参照先が先に消えることはない
-        let g: MutexGuard<'static, ()> = unsafe { std::mem::transmute(self.gpu.draw.lock().unwrap()) };
+        self.t = receiver_core::clock::now_ns();
         unsafe {
             let s: IDXGISurface = match &self.surface {
                 Surface::Layered { chain, .. } | Surface::Window { chain } => chain.GetBuffer(0)?,
-                Surface::Image(t) => t.tex.cast()?,
+                Surface::Image(t) => t.side.as_ref().unwrap().cast()?,
             };
             let alpha = if matches!(self.surface, Surface::Window { .. }) { D2D1_ALPHA_MODE_IGNORE } else { D2D1_ALPHA_MODE_PREMULTIPLIED };
             let dpi = 96.0 * self.scale;
@@ -261,7 +273,6 @@ impl Painter {
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.Clear(Some(&cf(clear)));
         }
-        self.held = Some(g);
         Ok(())
     }
 
@@ -270,11 +281,14 @@ impl Painter {
         unsafe {
             let e = self.dc.EndDraw(None, None);
             self.dc.SetTarget(None);
-            self.held = None;
+            let t = crate::util::span(4, self.t);
             e?;
             match &self.surface {
-                Surface::Layered { chain, .. } | Surface::Window { chain } => chain.Present(sync, DXGI_PRESENT(0)).ok(),
-                Surface::Image(_) => Ok(()),
+                Surface::Layered { chain, .. } | Surface::Window { chain } => { let r = chain.Present(sync, DXGI_PRESENT(0)).ok(); crate::util::span(5, t); r }
+                Surface::Image(_) => {
+                    self.gpu.finish_side();
+                    Ok(())
+                }
             }
         }
     }
@@ -440,7 +454,7 @@ impl Painter {
                     dpiY: 96.0,
                     ..Default::default()
                 };
-                let b = self.dc.CreateBitmapFromDxgiSurface(&t.tex.cast::<IDXGISurface>()?, Some(&p))?;
+                let b = self.dc.CreateBitmapFromDxgiSurface(&t.side.as_ref().ok_or(windows::Win32::Foundation::E_FAIL)?.cast::<IDXGISurface>()?, Some(&p))?;
                 let rt: &ID2D1RenderTarget = &self.dc;
                 let br = rt.CreateBitmapBrush(&b, None, None)?;
                 br.SetTransform(&Matrix3x2 { M11: r.w / t.w as f32, M12: 0.0, M21: 0.0, M22: r.h / t.h as f32, M31: r.x, M32: r.y });
@@ -480,6 +494,9 @@ impl Painter {
                 // 和文でも欧文でも、字面の中心が行の中心に来るように基準線を決める
                 let l = f.line();
                 t.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, l, l / 2.0 + f.size * 0.36)?;
+            }
+            if let (Some(j), false) = (&self.japanese, f.icon) {
+                t.cast::<IDWriteTextFormat1>()?.SetFontFallback(j)?;
             }
             t.SetWordWrapping(if f.wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
             if !f.wrap && !f.icon {

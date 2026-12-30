@@ -59,6 +59,11 @@ pub struct Voice {
     /// 音量(0〜1)。
     volume: AtomicU32,
     muted: AtomicBool,
+    balance: AtomicU32,
+    /// 全体の音量。
+    master: AtomicU32,
+    /// 溜め方(0: 少なめ、1: 標準、2: 多め)。
+    pub hold: AtomicU32,
     /// 端末側の音量(倍率)。
     sender: AtomicU32,
     pub delay_ms: AtomicU32,
@@ -72,13 +77,17 @@ pub struct Voice {
     pub dropped: AtomicU64,
     /// 直近の音の大きさ。操作部のメーターに使う。
     peak: AtomicU32,
+    /// 実際に鳴らした左右の大きさ。
+    level: [AtomicU32; 2],
     /// いまの遅れ(ミリ秒)。
     pub latency: AtomicU32,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-const MIN_TARGET: f64 = 0.030;
-const MAX_TARGET: f64 = 0.200;
+const MIN_TARGET: f64 = 0.012;
+const MAX_TARGET: f64 = 0.250;
+/// 溜め方ごとの、始めの溜まりと、いちばん減ったときに残しておく余裕(秒)。
+const HOLDS: [(f64, f64); 3] = [(0.020, 0.004), (0.030, 0.010), (0.090, 0.045)];
 
 impl Voice {
     pub fn new(output: &str) -> Arc<Voice> {
@@ -86,6 +95,9 @@ impl Voice {
             queue: Mutex::default(),
             volume: AtomicU32::new(1f32.to_bits()),
             muted: AtomicBool::new(false),
+            balance: AtomicU32::new(0),
+            master: AtomicU32::new(1f32.to_bits()),
+            hold: AtomicU32::new(1),
             sender: AtomicU32::new(1f32.to_bits()),
             delay_ms: AtomicU32::new(0),
             output: Mutex::new(output.into()),
@@ -96,11 +108,22 @@ impl Voice {
             played: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             peak: AtomicU32::new(0),
+            level: Default::default(),
             latency: AtomicU32::new(0),
             thread: Mutex::new(None),
         })
     }
 
+    pub fn set_all(&self, volume: f32, muted: bool, balance: f32, master: f32, hold: u32) {
+        self.balance.store(balance.clamp(-1.0, 1.0).to_bits(), Relaxed);
+        self.master.store(master.clamp(0.0, 1.0).to_bits(), Relaxed);
+        self.hold.store(hold, Relaxed);
+        self.set(volume, muted);
+    }
+    /// 左右それぞれの大きさ(0〜1)。
+    pub fn level(&self) -> [f32; 2] {
+        self.level.each_ref().map(|l| f32::from_bits(l.load(Relaxed)))
+    }
     pub fn set(&self, volume: f32, muted: bool) {
         self.volume.store(volume.clamp(0.0, 1.0).to_bits(), Relaxed);
         self.muted.store(muted, Relaxed);
@@ -116,14 +139,20 @@ impl Voice {
             self.changed.store(true, Relaxed);
         }
     }
-    /// 聞こえる音量(端末側の音量も含む)。
+    /// 左右それぞれの、聞こえる音量。
+    pub fn gains(&self) -> [f32; 2] {
+        let (g, b) = (self.gain(), f32::from_bits(self.balance.load(Relaxed)));
+        [g * (1.0 - b.max(0.0)), g * (1.0 + b.min(0.0))]
+    }
+    /// 聞こえる音量(端末側と全体の音量も含む)。
     pub fn gain(&self) -> f32 {
         if self.muted.load(Relaxed) {
             return 0.0;
         }
         // 耳の感じ方に近づけるため、つまみの位置を 2 乗する
         let v = f32::from_bits(self.volume.load(Relaxed));
-        v * v * f32::from_bits(self.sender.load(Relaxed))
+        let m = f32::from_bits(self.master.load(Relaxed));
+        v * v * m * m * f32::from_bits(self.sender.load(Relaxed))
     }
     pub fn peak(&self) -> f32 {
         f32::from_bits(self.peak.load(Relaxed))
@@ -142,6 +171,7 @@ impl Voice {
             let _ = t.join();
         }
         self.peak.store(0, Relaxed);
+        self.level.iter().for_each(|l| l.store(0, Relaxed));
     }
     /// 出力まで届いた量。音が出ないときに、どこで止まったかを見る。
     pub fn flow(&self) -> String {
@@ -193,7 +223,7 @@ impl Voice {
         }
         m.closing = true;
         *more += 1;
-        m.gain == 0.0 || *more > 8
+        m.gain == [0.0; 2] || *more > 8
     }
 
     fn idle(&self) -> bool {
@@ -319,7 +349,9 @@ struct Mixer {
     target: f64,
     level: f64,
     running: bool,
-    gain: f32,
+    gain: [f32; 2],
+    /// この 1 秒ほどで、いちばん減ったときの残り(秒)と、測り始めてからの時間。
+    floor: (f64, f64),
     closing: bool,
     chunk: Vec<f32>,
 }
@@ -330,10 +362,11 @@ impl Mixer {
             rs: Resampler::new(RATE, rate),
             rate: rate as f64,
             ready: vec![],
-            target: MIN_TARGET,
+            target: 0.0,
             level: 0.0,
             running: false,
-            gain: 0.0,
+            gain: [0.0; 2],
+            floor: (f64::MAX, 0.0),
             closing: false,
             chunk: vec![],
         }
@@ -341,6 +374,10 @@ impl Mixer {
 
     fn fill(&mut self, v: &Voice, frames: usize, pending: f64, out: &mut Vec<f32>) {
         out.clear();
+        let (first, spare) = HOLDS[v.hold.load(Relaxed).min(2) as usize];
+        if self.target == 0.0 {
+            self.target = first;
+        }
         let want = self.target + v.delay_ms.load(Relaxed) as f64 / 1000.0;
         let mut q = v.queue.lock().unwrap();
         let held = (q.len() / 2) as f64 / RATE as f64;
@@ -348,6 +385,7 @@ impl Mixer {
             if held >= want {
                 self.running = true;
                 self.level = held;
+                self.floor = (f64::MAX, 0.0);
             }
         } else {
             self.level += (held - self.level) * 0.02;
@@ -360,7 +398,7 @@ impl Mixer {
             }
         }
         if self.running {
-            let trim = 1.0 + ((self.level - want) * 0.1).clamp(-0.005, 0.005);
+            let trim = 1.0 + ((self.level - want) * 0.2).clamp(-0.005, 0.005);
             while self.ready.len() < frames * 2 {
                 let need = ((frames * 2 - self.ready.len()) as f64 / 2.0 * self.rs.step * trim).ceil() as usize + 1;
                 let n = (need * 2).min(q.len());
@@ -376,7 +414,22 @@ impl Mixer {
                 v.played.fetch_add(n as u64 / 2, Relaxed);
                 self.rs.process(&self.chunk, trim, &mut self.ready);
             }
-            self.target = (self.target - 0.0005 * frames as f64 / self.rate).max(MIN_TARGET);
+            if self.running {
+                // 届き方の揺れに合わせる。いちばん減ったときの残りが、いつも余裕より多ければ縮める
+                let rest = (q.len() / 2) as f64 / RATE as f64 - (want - self.target);
+                let t = frames as f64 / self.rate;
+                self.floor = (self.floor.0.min(rest), self.floor.1 + t);
+                if rest < spare {
+                    self.target = (self.target + (spare - rest) * 0.25).min(MAX_TARGET);
+                }
+                if self.floor.1 >= 1.5 {
+                    let more = self.floor.0 - spare;
+                    if more > 0.0 {
+                        self.target = (self.target - (more * 0.5).min(0.006)).max(MIN_TARGET);
+                    }
+                    self.floor = (f64::MAX, 0.0);
+                }
+            }
         }
         drop(q);
         v.latency.store(((held + pending) * 1000.0) as u32, Relaxed);
@@ -391,14 +444,20 @@ impl Mixer {
         }
         if !self.running && n == 0 {
             // 途切れている間に 0 へ戻し、戻ったときは短く上げる
-            self.gain = 0.0;
+            self.gain = [0.0; 2];
         }
-        let to = if self.closing { 0.0 } else { v.gain() };
+        let to = if self.closing { [0.0; 2] } else { v.gains() };
         let step = 1.0 / (self.rate as f32 * 0.015);
         for s in out.chunks_exact_mut(2) {
-            self.gain += (to - self.gain).clamp(-step, step);
-            s[0] = (s[0] * self.gain).clamp(-1.0, 1.0);
-            s[1] = (s[1] * self.gain).clamp(-1.0, 1.0);
+            for i in 0..2 {
+                self.gain[i] += (to[i] - self.gain[i]).clamp(-step, step);
+                s[i] = (s[i] * self.gain[i]).clamp(-1.0, 1.0);
+            }
+        }
+        let fall = (-(frames as f32 / self.rate as f32) * 6.0).exp();
+        for (i, l) in v.level.iter().enumerate() {
+            let p = out.iter().skip(i).step_by(2).fold(0f32, |a, b| a.max(b.abs()));
+            l.store(p.max(f32::from_bits(l.load(Relaxed)) * fall).to_bits(), Relaxed);
         }
     }
 }

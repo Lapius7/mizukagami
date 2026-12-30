@@ -2,12 +2,11 @@
 
 use crate::audio::{Voice, RATE};
 use crate::gfx::{Compositor, Gpu, Target};
-use crate::source::Source;
 use crate::stage::Scene;
 use crate::util::{log, Event};
 use receiver_core::bitstream::split_annexb;
 use receiver_core::clock::now_ns;
-use receiver_core::layout::{Arrange, Rect};
+use receiver_core::layout::Rect;
 use receiver_core::mirror::{h264_from_params, VideoConfig, VideoPacket};
 use receiver_core::mp4::{Media, Writer, VIDEO_SCALE};
 use std::collections::VecDeque;
@@ -368,20 +367,24 @@ pub struct Mix {
     base: u64,
     buf: VecDeque<f32>,
     lines: Vec<(u32, Line)>,
+    paused: bool,
 }
 
 impl Mix {
     fn new(start: u64) -> Mix {
-        Mix { start, base: 0, buf: VecDeque::new(), lines: vec![] }
+        Mix { start, base: 0, buf: VecDeque::new(), lines: vec![], paused: false }
     }
-    pub fn add(&mut self, id: u32, pcm: &[f32], at: u64, gain: f32) {
+    pub fn add(&mut self, id: u32, pcm: &[f32], at: u64, gain: [f32; 2]) {
+        if self.paused {
+            return;
+        }
         let start = self.start;
         if !self.lines.iter().any(|l| l.0 == id) {
             self.lines.push((id, Line::new(start)));
         }
         let l = &mut self.lines.iter_mut().find(|l| l.0 == id).unwrap().1;
         let Some(pos) = l.place(at, pcm.len() as u64 / 2) else { return };
-        if gain <= 0.0 {
+        if gain == [0.0; 2] {
             return;
         }
         for (i, v) in pcm.iter().enumerate() {
@@ -396,8 +399,13 @@ impl Mix {
             if self.buf.len() <= k {
                 self.buf.resize(k + 1, 0.0);
             }
-            self.buf[k] += v * gain;
+            self.buf[k] += v * gain[i & 1];
         }
+    }
+    /// 止めていた間を、なかったことにする。
+    fn skip(&mut self, ns: u64) {
+        self.start += ns;
+        self.lines.iter_mut().for_each(|l| l.1.start += ns);
     }
     /// 位置 `to` までを取り出す。足りない所は無音。
     fn take(&mut self, to: u64) -> Vec<f32> {
@@ -410,68 +418,200 @@ impl Mix {
     }
 }
 
+/// 直前の映像と音。圧縮したまま持ち、古い分から捨てる。
+#[derive(Default)]
+pub struct Ring {
+    media: Option<Vec<Media>>,
+    list: VecDeque<(usize, u64, bool, Arc<[u8]>)>,
+    bytes: usize,
+    /// 残しておく長さ(1/90000 秒)。
+    keep: u64,
+}
+
+impl Ring {
+    fn ms(track: usize, dts: u64) -> u64 {
+        dts * 1000 / if track == 0 { VIDEO_SCALE as u64 } else { RATE as u64 }
+    }
+    fn push(&mut self, track: usize, dts: u64, key: bool, d: Vec<u8>) {
+        self.bytes += d.len();
+        self.list.push_back((track, dts, key, d.into()));
+        if track == 0 && key {
+            // 残す範囲より前に区切りの絵があれば、その手前は要らない
+            let edge = dts.saturating_sub(self.keep);
+            if let Some(n) = self.list.iter().rposition(|x| x.0 == 0 && x.2 && x.1 <= edge) {
+                self.bytes -= self.list.drain(..n).map(|x| x.3.len()).sum::<usize>();
+            }
+        }
+    }
+    pub fn size(&self) -> usize {
+        self.bytes
+    }
+    /// いまの長さ(ミリ秒)。
+    pub fn length(&self) -> u64 {
+        let mut v = self.list.iter().filter(|x| x.0 == 0).map(|x| Self::ms(0, x.1));
+        v.next().zip(v.next_back()).map_or(0, |(a, b)| b - a)
+    }
+    /// 最後の `secs` 秒をファイルにする。書き込みは別のスレッドで行う。
+    pub fn save(&self, path: PathBuf, secs: u32, done: impl FnOnce(bool) + Send + 'static) {
+        let end = self.list.iter().rev().find(|x| x.0 == 0).map_or(0, |x| x.1);
+        let edge = end.saturating_sub(secs as u64 * VIDEO_SCALE as u64);
+        let from = self.list.iter().rposition(|x| x.0 == 0 && x.2 && x.1 <= edge).or(self.list.iter().position(|x| x.0 == 0 && x.2));
+        let (media, list) = (self.media.clone(), from.map(|n| self.list.iter().skip(n).cloned().collect::<Vec<_>>()));
+        let _ = std::thread::Builder::new().name("rec-save".into()).spawn(move || {
+            crate::thread_role(crate::Role::Work);
+            let r = (|| -> Result<()> {
+                let (media, list) = media.zip(list).ok_or(E_FAIL)?;
+                let zero = list[0].1;
+                let sound = (zero as u128 * RATE as u128 / VIDEO_SCALE as u128) as u64;
+                let mut w = io(Writer::new(BufWriter::with_capacity(1 << 20, io(File::create(&path))?), media))?;
+                w.skip_ms = Ring::ms(0, edge.saturating_sub(zero)) as u32;
+                for (t, dts, key, d) in list {
+                    let base = if t == 0 { zero } else { sound };
+                    if dts >= base {
+                        io(w.push(t, dts - base, key, d.to_vec()))?;
+                    }
+                }
+                io(w.finish())?;
+                Ok(())
+            })();
+            if let Err(e) = &r {
+                log(format!("replay: {:08x} {}", e.code().0, e.message()));
+            }
+            done(r.is_ok());
+        });
+    }
+}
+
+/// 圧縮したものの行き先。
+enum Sink {
+    File { path: PathBuf, w: Option<Out>, early: Vec<(u64, Vec<u8>)>, total: Arc<AtomicU64> },
+    Ring(Arc<Mutex<Ring>>),
+}
+
+impl Sink {
+    fn write(&mut self, video: Vec<(i64, Vec<u8>)>, sound: Vec<(u64, Vec<u8>)>, aac: &Aac) -> Result<()> {
+        for (t, d) in video {
+            let nals = split_annexb(&d);
+            let find = |k: u8| nals.iter().copied().find(|n| n.first().is_some_and(|b| b & 31 == k));
+            let head = || find(7).zip(find(8)).and_then(|(s, p)| h264_from_params(s, p)).map(|c| vec![Media::from(&c), aac.media()]);
+            match self {
+                Sink::File { path, w: w @ None, .. } => {
+                    let Some(m) = head() else { continue };
+                    let f = io(File::create(path))?;
+                    *w = Some(io(Writer::new(BufWriter::with_capacity(1 << 20, f), m))?);
+                }
+                Sink::Ring(r) => {
+                    let mut r = r.lock().unwrap();
+                    if r.media.is_none() {
+                        r.media = head();
+                    }
+                    if r.media.is_none() {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let mut b = Vec::with_capacity(d.len() + 16);
+            for n in nals.iter().filter(|n| !matches!(n.first().map(|b| b & 31), None | Some(6..=9))) {
+                b.extend_from_slice(&(n.len() as u32).to_be_bytes());
+                b.extend_from_slice(n);
+            }
+            let (dts, key) = (t as u64 * 9 / 1000, find(5).is_some());
+            match self {
+                Sink::File { w, total, .. } => {
+                    total.fetch_add(b.len() as u64, Relaxed);
+                    io(w.as_mut().unwrap().push(0, dts, key, b))?;
+                }
+                Sink::Ring(r) => r.lock().unwrap().push(0, dts, key, b),
+            }
+        }
+        match self {
+            Sink::File { w, early, .. } => {
+                early.extend(sound);
+                if let Some(w) = w {
+                    for (t, d) in early.drain(..) {
+                        io(w.push(1, t, true, d))?;
+                    }
+                }
+            }
+            Sink::Ring(r) => {
+                let mut r = r.lock().unwrap();
+                sound.into_iter().for_each(|(t, d)| r.push(1, t, true, d));
+            }
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<()> {
+        match self {
+            Sink::File { w: Some(w), .. } => io(w.finish()).map(|_| ()),
+            Sink::File { .. } => Err(E_FAIL.into()),
+            Sink::Ring(_) => Ok(()),
+        }
+    }
+}
+
 pub struct Mixed {
     stop: Arc<Event>,
     thread: Mutex<Option<JoinHandle<Result<()>>>>,
     pub mix: Arc<Mutex<Mix>>,
     pub scene: Arc<Mutex<Scene>>,
-    pub path: PathBuf,
+    pub paused: Arc<AtomicBool>,
     pub bytes: Arc<AtomicU64>,
+    /// 録った長さ(ミリ秒)。止めていた間は含まない。
+    pub length: Arc<AtomicU64>,
     pub dropped: Arc<AtomicU64>,
     pub failed: Arc<AtomicBool>,
-    pub encoder: Arc<Mutex<String>>,
 }
 
-/// 録画の大きさ。1 台だけなら絵の大きさに、並べるなら 16:9 に合わせる。
-pub fn output_size(scene: &Scene, wide: bool) -> (u32, u32) {
-    let size = |s: &Option<(Arc<Source>, receiver_core::layout::Views)>| {
-        let (s, v) = s.as_ref()?;
-        let c = s.config.lock().unwrap().clone()?;
-        let (w, h) = (c.info.width as f32, c.info.height as f32);
-        Some(v[receiver_core::layout::side(w, h)].size(w, h))
-    };
-    let v: Vec<_> = scene.sources.iter().filter_map(size).collect();
-    let two = v.len() == 2 && scene.arrange != Arrange::Single;
+/// 録画の大きさ。窓と同じ縦横比で、主画面の映像が元の大きさに近くなるようにする。
+pub fn output_size(scene: &Scene) -> (u32, u32) {
+    let (cw, ch) = (scene.size.0.max(1) as f32, scene.size.1.max(1) as f32);
+    let frames = scene.frames();
+    let l = scene.layers(&frames, scene.views(&frames), [None, None], (cw, ch), |r| r.map(|r| r.map(|r| (r, 1.0))));
+    let two = l.len() > 1;
+    let k = l.first().map_or(1.0, |l| l.view.size(l.frame.info.width as f32, l.frame.info.height as f32).1 / l.rect.h.max(1.0));
+    // 並べたときは画素が増えるので、圧縮の負荷を抑える
+    let k = k.min(if two { 2560.0 } else { 3840.0 } / cw.max(ch)).max(720.0 / cw.max(ch));
     let even = |v: f32| ((v / 2.0).round() as u32 * 2).max(64);
-    match v.first() {
-        Some((w, h)) if !two && !wide => {
-            let s = (3840.0 / w.max(*h)).min(1.0);
-            (even(w * s), even(h * s))
-        }
-        Some((w, h)) if w.min(*h) > 1200.0 => (2560, 1440),
-        _ => (1920, 1080),
-    }
+    (even(cw * k), even(ch * k))
 }
 
 impl Mixed {
     pub fn start(gpu: Arc<Gpu>, path: PathBuf, scene: Scene, size: (u32, u32), fps: u32) -> Mixed {
+        let total = Arc::<AtomicU64>::default();
+        let sink = Sink::File { path, w: None, early: vec![], total: total.clone() };
+        Self::run(gpu, sink, scene, size, fps, bitrate(size.0, size.1, fps), total)
+    }
+    /// 直前の `secs` 秒を、いつでも取り出せるように録り続ける。
+    pub fn replay(gpu: Arc<Gpu>, scene: Scene, secs: u32) -> (Mixed, Arc<Mutex<Ring>>) {
+        let ring = Arc::new(Mutex::new(Ring { keep: secs as u64 * VIDEO_SCALE as u64, ..Default::default() }));
+        let (w, h) = output_size(&scene);
+        // メモリに置くので、長い辺を 1920 までにする
+        let k = (1920.0 / w.max(h) as f32).min(1.0);
+        let size = ((w as f32 * k / 2.0).round() as u32 * 2, (h as f32 * k / 2.0).round() as u32 * 2);
+        (Self::run(gpu, Sink::Ring(ring.clone()), scene, size, 60, 10_000_000, Arc::default()), ring)
+    }
+
+    fn run(gpu: Arc<Gpu>, sink: Sink, scene: Scene, size: (u32, u32), fps: u32, rate: u32, bytes: Arc<AtomicU64>) -> Mixed {
         let t0 = now_ns();
         let m = Mixed {
             stop: Arc::new(Event::new()),
             thread: Mutex::new(None),
             mix: Arc::new(Mutex::new(Mix::new(t0))),
             scene: Arc::new(Mutex::new(scene)),
-            path,
-            bytes: Arc::default(),
+            paused: Arc::default(),
+            bytes,
+            length: Arc::default(),
             dropped: Arc::default(),
             failed: Arc::default(),
-            encoder: Arc::default(),
         };
-        let (stop, mix, sc, p, b, d, f, e) = (
-            m.stop.clone(),
-            m.mix.clone(),
-            m.scene.clone(),
-            m.path.clone(),
-            m.bytes.clone(),
-            m.dropped.clone(),
-            m.failed.clone(),
-            m.encoder.clone(),
-        );
+        let j = Job { gpu, size, fps, rate, t0, stop: m.stop.clone(), mix: m.mix.clone(), scene: m.scene.clone(), paused: m.paused.clone(), length: m.length.clone(), dropped: m.dropped.clone() };
+        let f = m.failed.clone();
         *m.thread.lock().unwrap() = std::thread::Builder::new()
             .name("rec-mix".into())
             .spawn(move || {
                 crate::thread_role(crate::Role::Media);
-                let r = mixed(&gpu, &p, &sc, &mix, size, fps, t0, &stop, &b, &d, &e);
+                let r = j.run(sink);
                 if let Err(x) = &r {
                     log(format!("record: {:08x} {}", x.code().0, x.message()));
                     f.store(true, Release);
@@ -813,97 +953,86 @@ fn bitrate(w: u32, h: u32, fps: u32) -> u32 {
     ((w as f64 * h as f64 * fps as f64 * 0.13) as u32).clamp(6_000_000, 60_000_000)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mixed(
-    gpu: &Gpu,
-    path: &Path,
-    scene: &Mutex<Scene>,
-    mix: &Mutex<Mix>,
+/// 合成して圧縮する 1 本分の仕事。
+struct Job {
+    gpu: Arc<Gpu>,
     size: (u32, u32),
     fps: u32,
+    rate: u32,
     t0: u64,
-    stop: &Event,
-    total: &AtomicU64,
-    dropped: &AtomicU64,
-    encoder: &Mutex<String>,
-) -> Result<()> {
-    let comp = Compositor::new(gpu)?;
-    let target = gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-    let conv = ToNv12::new(gpu, &target)?;
-    let (mut enc, name) = H264::new(gpu, size.0, size.1, fps, bitrate(size.0, size.1, fps))?;
-    log(format!("recording {}x{} with {name}", size.0, size.1));
-    *encoder.lock().unwrap() = name;
-    let mut aac = Aac::new()?;
-    let mut w: Option<Out> = None;
-    let mut early: Vec<(u64, Vec<u8>)> = vec![];
-    let mut write = |video: Vec<(i64, Vec<u8>)>, sound: Vec<(u64, Vec<u8>)>, aac: &Aac| -> Result<()> {
-        for (t, d) in video {
-            let nals = split_annexb(&d);
-            let find = |k: u8| nals.iter().copied().find(|n| n.first().is_some_and(|b| b & 31 == k));
-            if w.is_none() {
-                let Some(c) = find(7).zip(find(8)).and_then(|(s, p)| h264_from_params(s, p)) else { continue };
-                let f = io(File::create(path))?;
-                w = Some(io(Writer::new(BufWriter::with_capacity(1 << 20, f), vec![Media::from(&c), aac.media()]))?);
+    stop: Arc<Event>,
+    mix: Arc<Mutex<Mix>>,
+    scene: Arc<Mutex<Scene>>,
+    paused: Arc<AtomicBool>,
+    length: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Job {
+    fn run(self, mut sink: Sink) -> Result<()> {
+        let (gpu, size, fps, mut t0) = (&*self.gpu, self.size, self.fps as u64, self.t0);
+        let comp = Compositor::new(gpu)?;
+        let target = gpu.target(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let conv = ToNv12::new(gpu, &target)?;
+        let (mut enc, name) = H264::new(gpu, size.0, size.1, self.fps, self.rate)?;
+        log(format!("recording {}x{} with {name}", size.0, size.1));
+        let mut aac = Aac::new()?;
+        let step = 10_000_000 / fps as i64;
+        let sound = |now: u64, t0: u64| (now.saturating_sub(t0) as u128 * RATE as u128 / 1_000_000_000) as u64;
+        let mut i = 0u64;
+        loop {
+            if self.paused.load(Relaxed) {
+                // 止めている間は時計も止める。再開すると、続きからつながる
+                let from = now_ns();
+                self.mix.lock().unwrap().paused = true;
+                while self.paused.load(Relaxed) && !self.stop.wait(10) {}
+                let over = self.paused.load(Relaxed);
+                let gap = now_ns() - from;
+                let mut m = self.mix.lock().unwrap();
+                m.skip(gap);
+                m.paused = false;
+                t0 += gap;
+                if over {
+                    break;
+                }
             }
-            let mut b = Vec::with_capacity(d.len() + 16);
-            for n in nals.iter().filter(|n| !matches!(n.first().map(|b| b & 31), None | Some(6..=9))) {
-                b.extend_from_slice(&(n.len() as u32).to_be_bytes());
-                b.extend_from_slice(n);
+            // 決まった間隔で 1 枚ずつ。遅れたら、その分は飛ばす
+            let due = t0 + i * 1_000_000_000 / fps;
+            let now = now_ns();
+            if self.stop.wait(if due > now { ((due - now) / 1_000_000) as u32 } else { 0 }) {
+                break;
             }
-            total.fetch_add(b.len() as u64, Relaxed);
-            io(w.as_mut().unwrap().push(0, t as u64 * 9 / 1000, find(5).is_some(), b))?;
-        }
-        early.extend(sound);
-        if let Some(w) = &mut w {
-            for (t, d) in early.drain(..) {
-                io(w.push(1, t, true, d))?;
+            let late = now_ns().saturating_sub(due) * fps / 1_000_000_000;
+            if late > 0 {
+                self.dropped.fetch_add(late, Relaxed);
+                i += late;
             }
-        }
-        Ok(())
-    };
-    let step = 10_000_000 / fps as i64;
-    let mut i = 0u64;
-    loop {
-        // 決まった間隔で 1 枚ずつ。遅れたら、その分は飛ばす
-        let due = t0 + i * 1_000_000_000 / fps as u64;
-        let now = now_ns();
-        let done = stop.wait(if due > now { ((due - now) / 1_000_000) as u32 } else { 0 });
-        if done {
-            break;
-        }
-        let late = (now_ns().saturating_sub(due)) * fps as u64 / 1_000_000_000;
-        if late > 0 {
-            dropped.fetch_add(late, Relaxed);
-            i += late;
-        }
-        let time = i as i64 * 10_000_000 / fps as i64;
-        i += 1;
-        draw(gpu, &comp, &target.rtv, (size.0 as f32, size.1 as f32), &scene.lock().unwrap().clone());
-        match enc.make(gpu, &conv, &target, time, step)? {
-            Some(s) if enc.wait.len() < 8 => enc.wait.push_back(s),
-            _ => {
-                dropped.fetch_add(1, Relaxed);
+            let time = i as i64 * 10_000_000 / fps as i64;
+            self.length.store(i * 1000 / fps, Relaxed);
+            i += 1;
+            let scene = self.scene.lock().unwrap().clone();
+            draw(gpu, &comp, &target.rtv, (size.0 as f32, size.1 as f32), &scene);
+            match enc.make(gpu, &conv, &target, time, step)? {
+                Some(s) if enc.wait.len() < 8 => enc.wait.push_back(s),
+                _ => {
+                    self.dropped.fetch_add(1, Relaxed);
+                }
             }
+            let (mut v, mut a) = (vec![], vec![]);
+            enc.pump(&mut v)?;
+            // 音は、遅れて届く分を待ってから混ぜる
+            let pcm = self.mix.lock().unwrap().take(sound(now_ns(), t0 + 300_000_000));
+            aac.push(&pcm, &mut a)?;
+            sink.write(v, a, &aac)?;
         }
         let (mut v, mut a) = (vec![], vec![]);
-        enc.pump(&mut v)?;
-        // 音は、遅れて届く分を待ってから混ぜる
-        let to = (now_ns().saturating_sub(t0 + 300_000_000) as u128 * RATE as u128 / 1_000_000_000) as u64;
-        let pcm = mix.lock().unwrap().take(to);
+        enc.finish(&mut v)?;
+        // 音は、最後の絵のところで終える
+        let pcm = self.mix.lock().unwrap().take(sound(t0 + i * 1_000_000_000 / fps, t0));
         aac.push(&pcm, &mut a)?;
-        write(v, a, &aac)?;
-    }
-    let (mut v, mut a) = (vec![], vec![]);
-    enc.finish(&mut v)?;
-    let to = (now_ns().saturating_sub(t0) as u128 * RATE as u128 / 1_000_000_000) as u64;
-    let pcm = mix.lock().unwrap().take(to);
-    aac.push(&pcm, &mut a)?;
-    aac.finish(&mut a)?;
-    write(v, a, &aac)?;
-    drop(write);
-    match w {
-        Some(w) => io(w.finish()).map(|_| ()),
-        None => Err(E_FAIL.into()),
+        aac.finish(&mut a)?;
+        sink.write(v, a, &aac)?;
+        sink.finish()
     }
 }
 
@@ -911,7 +1040,7 @@ fn mixed(
 pub fn draw(gpu: &Gpu, comp: &Compositor, rtv: &ID3D11RenderTargetView, size: (f32, f32), scene: &Scene) {
     let frames = scene.frames();
     let layers = scene.layers(&frames, scene.views(&frames), [None, None], size, |r: [Option<Rect>; 2]| r.map(|r| r.map(|r| (r, 1.0))));
-    comp.draw(gpu, rtv, size.0, size.1, scene.back, &layers, None);
+    comp.draw(gpu, rtv, size.0, size.1, &scene.back, &layers, None);
 }
 
 /// 音の届いた時刻。映像に足した遅延と揃える。

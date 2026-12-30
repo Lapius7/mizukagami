@@ -16,6 +16,8 @@ mod record;
 #[cfg(windows)]
 mod shot;
 #[cfg(windows)]
+mod side;
+#[cfg(windows)]
 mod source;
 #[cfg(windows)]
 mod stage;
@@ -72,7 +74,7 @@ fn main() {
             if a.iter().any(|x| x == "--icon") {
                 return ui::gallery::icons(&gpu, std::path::Path::new(&dir));
             }
-            ui::gallery::run(&gpu, std::path::Path::new(&dir));
+            ui::gallery::run(&gpu, std::path::Path::new(&dir), &get("--only").unwrap_or_default());
             return;
         }
         let home = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default();
@@ -84,6 +86,7 @@ fn main() {
             gpu: get("--gpu").unwrap_or_default(),
             mdns: a.iter().any(|x| x == "--mdns"),
             one: get("--one"),
+            background: a.iter().any(|x| x == "--background"),
             hush: a.iter().any(|x| x == "--hush"),
             speaker: a.iter().any(|x| x == "--speaker"),
             script: script.split(',').filter_map(|s| s.split_once(':').and_then(|(t, c)| Some((t.trim().parse().ok()?, c.to_string())))).collect(),

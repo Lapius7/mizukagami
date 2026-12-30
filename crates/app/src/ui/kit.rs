@@ -100,12 +100,31 @@ pub mod glyph {
     pub const DOWN: u16 = 0xE70D;
     pub const WARN: u16 = 0xE7BA;
     pub const HIDE: u16 = 0xED1A;
-    pub const CHART: u16 = 0xE9D9;
     pub const WIFI: u16 = 0xE701;
     pub const SCREEN: u16 = 0xE7F4;
     pub const MORE: u16 = 0xE712;
     pub const UNDO: u16 = 0xE7A7;
     pub const SHOW: u16 = 0xE7B3;
+    pub const CHART: u16 = 0xE9D9;
+    pub const PANEL: u16 = 0xE9E9;
+    pub const SEARCH: u16 = 0xE721;
+    pub const LAYOUT: u16 = 0xF246;
+    pub const LIST: u16 = 0xE728;
+    pub const RESET: u16 = 0xE777;
+    pub const ADD: u16 = 0xE710;
+    pub const SAVE: u16 = 0xE74E;
+    pub const RIGHT: u16 = 0xE76C;
+    pub const HEAD: u16 = 0xE7F6;
+    pub const MINI: u16 = 0xE8A7;
+    pub const GRIP: u16 = 0xE784;
+    pub const PAUSE: u16 = 0xE769;
+    pub const PLAY: u16 = 0xE768;
+    pub const PLUG: u16 = 0xE839;
+    pub const REPLAY: u16 = 0xE81C;
+    pub const FLIP: u16 = 0xE7C5;
+    pub const EDIT: u16 = 0xE70F;
+    pub const VIDEO: u16 = 0xE8EA;
+    pub const UP: u16 = 0xE70E;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +181,39 @@ pub enum Look {
     Off,
 }
 
+/// つまみ 1 つ分の決まり。
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub lo: f32,
+    pub hi: f32,
+    pub def: f32,
+    pub step: f32,
+    /// 表示の単位と、表示するときに掛ける数。
+    pub unit: &'static str,
+    pub scale: f32,
+}
+
+impl Range {
+    pub const fn percent(lo: f32, hi: f32, def: f32) -> Range {
+        Range { lo, hi, def, step: 0.01, unit: "%", scale: 100.0 }
+    }
+    pub const fn new(lo: f32, hi: f32, def: f32, step: f32, unit: &'static str) -> Range {
+        Range { lo, hi, def, step, unit, scale: 1.0 }
+    }
+    fn digits(&self) -> usize {
+        let s = self.step * self.scale;
+        if s >= 0.99 { 0 } else if s >= 0.09 { 1 } else { 2 }
+    }
+    pub fn show(&self, v: f32) -> String {
+        let s = format!("{:.*}", self.digits(), v * self.scale);
+        let s = if s.trim_start_matches(['-', '0', '.']).is_empty() { s.trim_start_matches('-').to_string() } else { s };
+        format!("{s}{}{}", if self.unit.len() > 1 && !self.unit.starts_with('°') { " " } else { "" }, self.unit)
+    }
+    fn clean(&self, v: f32) -> f32 {
+        ((v / self.step).round() * self.step).clamp(self.lo, self.hi)
+    }
+}
+
 struct Anim {
     now: f32,
     seen: u64,
@@ -201,6 +253,14 @@ pub struct Ui {
     pub popup_result: Option<(Id, usize)>,
     /// 上に重なるものがあるとき、下の部品は反応させない。
     pub blocked: Option<Rect>,
+    /// 数を打ち込んでいるつまみ。
+    num: Option<(Id, Edit)>,
+    /// クリップボードに入れる文字。
+    pub copied: Option<String>,
+    /// 文字を入力中なら、変換候補を出す場所。
+    pub ime: Option<(f32, f32)>,
+    /// ホイールでつまみを動かせるか。長い面では、選んだつまみだけを動かす。
+    pub wheel: bool,
     /// 手がかりを出す遅延の後に、もう一度描く時刻。
     pub again: Option<f64>,
 }
@@ -218,6 +278,10 @@ impl Edit {
     pub fn new(s: &str) -> Edit {
         let text: Vec<char> = s.chars().collect();
         Edit { at: text.len(), from: text.len(), text, scroll: 0.0 }
+    }
+    /// 全体を選んだ状態で始める。
+    pub fn all(s: &str) -> Edit {
+        Edit { from: 0, ..Edit::new(s) }
     }
     pub fn string(&self) -> String {
         self.text.iter().collect()
@@ -254,6 +318,8 @@ pub struct Popup {
     pub selected: usize,
     pub cursor: usize,
     fresh: bool,
+    /// 開いた場所の配色。
+    pal: Palette,
     /// 窓に入りきらないとき、いちばん上に見せる項目。
     top: usize,
 }
@@ -285,6 +351,10 @@ impl Ui {
             popup_result: None,
             blocked: None,
             again: None,
+            num: None,
+            copied: None,
+            ime: None,
+            wheel: true,
         }
     }
 
@@ -307,6 +377,7 @@ impl Ui {
         self.order.clear();
         self.tip_wanted = None;
         self.popup_result = None;
+        self.ime = None;
         if self.input.pressed {
             self.ring = false;
         }
@@ -328,6 +399,10 @@ impl Ui {
             } else {
                 self.input.keys.push(*k);
             }
+        }
+        // 数を打ち込んでいる所から離れたら、次に描くときに確かめて閉じる
+        if self.num.as_ref().is_some_and(|n| !self.last_order.iter().any(|o| o.0 == n.0)) && self.frame > 1 {
+            self.num = self.num.take().filter(|n| n.0 == self.focus);
         }
     }
 
@@ -356,6 +431,14 @@ impl Ui {
         self.input.text.clear();
     }
 
+    /// いままでに置いた部品の数。
+    pub fn placed(&self) -> usize {
+        self.order.len()
+    }
+    /// 選択中の部品が、前の絵で何番目に、どこにあったか。
+    pub fn focus_at(&self) -> Option<(usize, Rect)> {
+        self.last_order.iter().position(|o| o.0 == self.focus).map(|i| (i, self.last_order[i].1))
+    }
     /// 選択中の部品の場所。画面外なら見える所まで送るのに使う。
     pub fn focus_rect(&self) -> Option<Rect> {
         self.last_order.iter().find(|o| o.0 == self.focus).map(|o| o.1)
@@ -553,6 +636,150 @@ impl Ui {
         hit
     }
 
+    /// 名前、つまみ、数を 1 行に並べたもの。数は打ち込める。ダブルクリックで初めの値に戻る。
+    pub fn dial(&mut self, key: impl Hash, r: Rect, label: &str, v: f32, g: Range) -> Option<f32> {
+        let lw = (r.w * 0.31).clamp(64.0, 150.0);
+        self.p.text(Rect::new(r.x, r.y, lw - 4.0, r.h), label, Font::new(13.0), self.t.ink);
+        self.dial_bare(key, Rect::new(r.x + lw, r.y, r.w - lw, r.h), v, g)
+    }
+
+    /// 名前を付けない、つまみと数。
+    pub fn dial_bare(&mut self, key: impl Hash, r: Rect, v: f32, g: Range) -> Option<f32> {
+        let k = id(key);
+        let mut new = None;
+        let nw = 62.0;
+        let s = Rect::new(r.x, r.y, r.w - nw - 6.0, r.h);
+        let n = Rect::new(r.right() - nw, r.y + (r.h - 28.0) / 2.0, nw, 28.0);
+        if let Some(x) = self.track(k, s, v, g) {
+            new = Some(x);
+        }
+        let nk = id((k, "num"));
+        if self.num.as_ref().is_some_and(|e| e.0 == nk) {
+            let (_, mut e) = self.num.take().unwrap();
+            for (c, d) in [(VK_UP, 1.0), (VK_DOWN, -1.0)] {
+                if self.key(c) {
+                    let x = g.clean(new.unwrap_or(v) + d * g.step);
+                    new = Some(x);
+                    e = Edit::all(&format!("{:.*}", g.digits(), x * g.scale));
+                }
+            }
+            let esc = self.key(VK_ESCAPE);
+            let away = self.focus != nk || self.input.pressed && !self.over(&n);
+            let (_, done, _) = self.field_id(nk, n, &mut e, 13.0, 8.0);
+            let done = done || away;
+            if done || esc {
+                let t: String = e.string().chars().map(|c| if ('０'..='９').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap() } else { c }).filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-')).collect();
+                if let Some(x) = t.parse::<f32>().ok().filter(|x| !esc && x.is_finite()) {
+                    new = Some(g.clean(x / g.scale));
+                }
+                if self.focus == nk {
+                    self.focus = k;
+                }
+            } else {
+                self.num = Some((nk, e));
+            }
+        } else {
+            let (over, down, hit) = self.press(nk, n);
+            if over {
+                self.cursor = Cursor::Text;
+            }
+            let bg = self.tone(nk, over, down, self.t.control.a(0.0));
+            self.p.fill(n, 6.0, bg);
+            let c = if (v - g.def).abs() > g.step * 0.5 { self.t.accent } else { self.t.soft };
+            self.p.text(Rect::new(n.x + 4.0, n.y, n.w - 10.0, n.h), &g.show(new.unwrap_or(v)), Font::new(12.5).weight(500).right().tabular(), c);
+            self.focus_ring(nk, n, 6.0);
+            if hit {
+                self.num = Some((nk, Edit::all(&format!("{:.*}", g.digits(), v * g.scale))));
+                self.focus = nk;
+                self.busy = true;
+            }
+        }
+        new.map(|x| x.clamp(g.lo, g.hi)).filter(|x| *x != v)
+    }
+
+    /// 横のつまみ。初めの値から塗る。
+    pub fn track(&mut self, k: Id, r: Rect, v: f32, g: Range) -> Option<f32> {
+        self.order.push((k, r));
+        let over = self.over(&r);
+        let mut new = None;
+        if over && self.input.pressed {
+            self.active = k;
+            self.focus = k;
+        }
+        if (over && self.active == 0) || self.active == k {
+            self.cursor = Cursor::Hand;
+        }
+        let pad = 8.0;
+        let wide = (r.w - pad * 2.0).max(1.0);
+        let pos = |v: f32| r.x + pad + wide * ((v - g.lo) / (g.hi - g.lo)).clamp(0.0, 1.0);
+        if self.active == k && self.input.down {
+            let mut x = g.lo + (self.input.at.0 - r.x - pad) / wide * (g.hi - g.lo);
+            // 初めの値の近くでは吸い付く
+            if (pos(x) - pos(g.def)).abs() < 4.0 {
+                x = g.def;
+            }
+            new = Some(g.clean(x));
+        }
+        if over && self.input.double {
+            new = Some(g.def);
+            self.active = 0;
+            self.input.down = false;
+        }
+        if over && self.input.wheel != 0.0 && (self.wheel || self.focus == k) {
+            new = Some(g.clean(v + self.input.wheel * g.step * 2.0));
+            self.input.wheel = 0.0;
+        }
+        if self.focus == k && self.popup.is_none() {
+            for q in std::mem::take(&mut self.input.keys) {
+                let big = if q.mods == 4 { 10.0 } else { 1.0 };
+                let at = new.unwrap_or(v);
+                match q.code {
+                    VK_LEFT | VK_DOWN if q.mods & 3 == 0 => new = Some(g.clean(at - g.step * big)),
+                    VK_RIGHT | VK_UP if q.mods & 3 == 0 => new = Some(g.clean(at + g.step * big)),
+                    VK_HOME if q.mods == 0 => new = Some(g.lo),
+                    VK_END if q.mods == 0 => new = Some(g.hi),
+                    0x2e if q.mods == 0 => new = Some(g.def),
+                    _ => self.input.keys.push(q),
+                }
+            }
+        }
+        let v = new.unwrap_or(v);
+        let h = self.ease(id((k, "h")), (over || self.active == k) as u8 as f32, 110.0);
+        let y = r.y + r.h / 2.0;
+        let (x, d) = (pos(v), pos(g.def));
+        self.p.fill(Rect::new(r.x + pad, y - 2.0, wide, 4.0), 2.0, self.t.press);
+        let from = if g.lo < 0.0 { d } else { r.x + pad };
+        self.p.fill(Rect::new(x.min(from), y - 2.0, (x - from).abs(), 4.0), 2.0, self.t.accent);
+        if g.lo < 0.0 {
+            self.p.fill(Rect::new(d - 1.0, y - 5.0, 2.0, 10.0), 1.0, self.t.soft);
+        }
+        self.p.circle(x, y, 6.5 + h * 1.5, self.t.accent);
+        if self.focus == k && self.ring {
+            self.p.ring(x, y, 11.0, self.t.focus, 2.0);
+        }
+        new
+    }
+
+    /// 文字を入力しているところか。操作のキーを、文字として使う。
+    pub fn typing(&self) -> bool {
+        self.ime.is_some()
+    }
+
+    /// 絵を中に描く、選べる札。(選ばれた, 中の場所)
+    pub fn tile(&mut self, key: impl Hash, r: Rect, on: bool, tip: &str) -> bool {
+        let k = id(key);
+        let (over, down, hit) = self.press(k, r);
+        let o = self.ease(id((k, "o")), on as u8 as f32, 120.0);
+        let bg = self.tone(k, over, down, self.t.control.mix(self.t.tint, o));
+        self.p.fill(r, 8.0, bg);
+        if o > 0.0 {
+            self.p.stroke(r, 8.0, self.t.accent.a(o), 2.0);
+        }
+        self.focus_ring(k, r, 8.0);
+        self.tip(k, r, tip, false);
+        hit
+    }
+
     /// 0〜1 のつまみ。変わったときだけ値を返す。
     pub fn slider(&mut self, key: impl Hash, r: Rect, v: f32, step: f32) -> Option<f32> {
         let k = id(key);
@@ -646,7 +873,7 @@ impl Ui {
         self.p.icon(Rect::new(r.right() - 30.0, r.y, 20.0, r.h), glyph::DOWN, 10.0, self.t.soft);
         self.focus_ring(k, r, 8.0);
         if hit && !open {
-            self.popup = Some(Popup { id: k, at: r, items: items.to_vec(), selected: sel, cursor: sel, fresh: true, top: 0 });
+            self.popup = Some(Popup { id: k, at: r, items: items.to_vec(), selected: sel, cursor: sel, fresh: true, top: 0, pal: self.t });
             self.preset(id((k, "pop")), 0.0);
         }
         self.popup_result.filter(|p| p.0 == k).map(|p| p.1).filter(|n| *n != sel)
@@ -654,25 +881,55 @@ impl Ui {
 
     /// 押すと項目が並ぶボタン。選んだ番号を返す。
     pub fn menu(&mut self, key: impl Hash, r: Rect, glyph: u16, tip: &str, items: &[String]) -> Option<usize> {
+        self.menu_at(key, r, glyph, tip, items, usize::MAX)
+    }
+
+    /// `sel` の項目に印を付けて並べる。
+    pub fn menu_at(&mut self, key: impl Hash, r: Rect, glyph: u16, tip: &str, items: &[String], sel: usize) -> Option<usize> {
         let k = id(key);
         let open = self.popup.as_ref().is_some_and(|p| p.id == k);
         if self.icon_button_id(k, r, glyph, 16.0, tip, open) && !open {
             let f = Font::new(13.5);
             let w = items.iter().map(|s| self.p.measure(s, f, 400.0).0).fold(120.0, f32::max) + 56.0;
             let at = Rect::new((r.x + (r.w - w) / 2.0).max(8.0), r.y - 6.0, w.min(self.p.dips().0 - 16.0), r.h);
-            self.popup = Some(Popup { id: k, at, items: items.to_vec(), selected: usize::MAX, cursor: 0, fresh: true, top: 0 });
+            self.popup = Some(Popup { id: k, at, items: items.to_vec(), selected: sel, cursor: 0, fresh: true, top: 0, pal: self.t });
             self.preset(id((k, "pop")), 0.0);
         }
         self.popup_result.filter(|p| p.0 == k).map(|p| p.1)
     }
 
+    /// 名前などを書き換える欄。Enter か、ほかを押したときに決まる。Esc でやめる。
+    pub fn entry(&mut self, key: impl Hash, r: Rect, state: &mut Option<Edit>, now: &str) -> Option<String> {
+        let k = id(key);
+        if state.is_some() && self.focus != k {
+            return state.take().map(|e| e.string()).filter(|s| s != now);
+        }
+        let mut e = state.take().unwrap_or_else(|| Edit::new(now));
+        if self.focus == k && self.key(VK_ESCAPE) {
+            self.focus = 0;
+            return None;
+        }
+        let (_, done, _) = self.field_id(k, r, &mut e, 13.5, 10.0);
+        if done {
+            self.focus = 0;
+            return Some(e.string()).filter(|s| s != now);
+        }
+        if self.focus == k {
+            *state = Some(e);
+        }
+        None
+    }
+
     /// 1 行の入力欄。(変わった, 確定した, 変換候補を出す場所)
     pub fn field(&mut self, key: impl Hash, r: Rect, e: &mut Edit) -> (bool, bool, Option<(f32, f32)>) {
-        let k = id(key);
+        self.field_id(id(key), r, e, 14.0, 12.0)
+    }
+
+    fn field_id(&mut self, k: Id, r: Rect, e: &mut Edit, size: f32, pad: f32) -> (bool, bool, Option<(f32, f32)>) {
         self.order.push((k, r));
         let over = self.over(&r);
-        let f = Font::new(14.0);
-        let inner = Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h);
+        let f = Font::new(size);
+        let inner = Rect::new(r.x + pad, r.y, r.w - pad * 2.0, r.h);
         let width = |ui: &Ui, e: &Edit, n: usize| ui.p.measure(&e.text[..n].iter().collect::<String>(), f, 4000.0).0;
         if over {
             self.cursor = Cursor::Text;
@@ -716,6 +973,13 @@ impl Ui {
                         e.at = e.text.len();
                     }
                     (VK_RETURN, 0) => done = true,
+                    (0x43 | 0x58, 1) => {
+                        self.copied = Some(e.selected()).filter(|s| !s.is_empty());
+                        if q.code == 0x58 && self.copied.is_some() {
+                            e.insert("");
+                            changed = true;
+                        }
+                    }
                     _ => self.input.keys.push(q),
                 }
             }
@@ -747,6 +1011,9 @@ impl Ui {
             self.again = Some(self.again.map_or(n, |a: f64| a.min(n)));
         }
         self.p.pop_clip();
+        if on {
+            self.ime = Some((inner.x + x - e.scroll, r.y + 9.0));
+        }
         (changed, done, on.then_some((inner.x + x - e.scroll, r.y + 9.0)))
     }
 
@@ -812,6 +1079,9 @@ impl Ui {
     fn draw_popup(&mut self) {
         let Some(p) = self.popup.take() else { return };
         let r = self.popup_rect(&p);
+        let t = std::mem::replace(&mut self.t, p.pal);
+        // 濃い操作部の上では、下が透けないようにする
+        self.t.panel.3 = 1.0;
         let a = self.ease(id((p.id, "pop")), 1.0, 90.0);
         self.p.push_fade(a);
         self.p.shadow(r, 10.0, 16.0, 0.28);
@@ -835,5 +1105,6 @@ impl Ui {
         }
         self.p.pop_fade(a);
         self.popup = Some(p);
+        self.t = t;
     }
 }

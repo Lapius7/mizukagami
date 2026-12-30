@@ -8,6 +8,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 pub const VIDEO_SCALE: u32 = 90_000;
 const MOVIE_SCALE: u32 = 1000;
 
+#[derive(Clone)]
 pub enum Media {
     Video { codec: Codec, record: Vec<u8>, info: SeqInfo },
     /// AAC-LC など。`asc` は AudioSpecificConfig。

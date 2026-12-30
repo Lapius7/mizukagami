@@ -1,11 +1,11 @@
-//! 静止画。PNG での保存とクリップボードへのコピー。
+//! 静止画。PNG か JPEG での保存とクリップボードへのコピー。
 
-use crate::gfx::{Compositor, Gpu};
+use crate::gfx::{Backdrop, Compositor, Finish, Gpu, Target};
 use crate::record::draw;
 use crate::stage::Scene;
 use std::path::Path;
 use windows::core::{w, Result, HSTRING};
-use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE, HANDLE, HWND};
+use windows::Win32::Foundation::{E_FAIL, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS};
 use windows::Win32::Graphics::Imaging::*;
@@ -40,10 +40,52 @@ pub fn take(gpu: &Gpu, scene: &Scene) -> Result<Image> {
     Ok(Image { w, h, px })
 }
 
-fn encode(img: &Image, to: &IStream) -> Result<()> {
+/// 1 台分だけを、元の大きさで撮る。切り抜きと向き、色は反映し、縁取りは付けない。
+pub fn take_one(gpu: &Gpu, scene: &Scene, i: usize) -> Result<Image> {
+    let mut s = scene.clone();
+    s.sources = [scene.sources[i].clone(), None];
+    s.finish[0] = Finish { style: Default::default(), ..scene.finish[i] };
+    s.back = Backdrop::Black;
+    let f = s.frames();
+    let v = s.views(&f)[0];
+    let (w, h) = f[0].as_ref().map(|f| v.size(f.info.width as f32, f.info.height as f32)).ok_or(E_FAIL)?;
+    s.size = (w.round() as u32, h.round() as u32);
+    take(gpu, &s)
+}
+
+/// 余白に敷く画像を読む。
+pub fn load(gpu: &Gpu, path: &Path) -> Result<Target> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        let d = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let src = d.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        src.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 || w as u64 * h as u64 > 200_000_000 {
+            return Err(E_FAIL.into());
+        }
+        // 画面より細かくしても見えないので、長い辺を 2560 までに縮める
+        let k = (2560.0 / w.max(h) as f64).min(1.0);
+        let (w, h) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
+        let s = f.CreateBitmapScaler()?;
+        s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
+        let c = f.CreateFormatConverter()?;
+        c.Initialize(&s, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        c.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+        let t = gpu.shared(w, h)?;
+        let _g = gpu.draw.lock().unwrap();
+        gpu.ctx.UpdateSubresource(&t.tex, 0, None, px.as_ptr() as *const _, w * 4, 0);
+        gpu.ctx.Flush();
+        drop(_g);
+        Ok(t)
+    }
+}
+
+fn encode(img: &Image, to: &IStream, jpeg: bool) -> Result<()> {
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let e = f.CreateEncoder(if jpeg { &GUID_ContainerFormatJpeg } else { &GUID_ContainerFormatPng }, std::ptr::null())?;
         e.Initialize(to, WICBitmapEncoderNoCache)?;
         let mut fr = None;
         e.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
@@ -66,12 +108,24 @@ pub fn save(img: &Image, path: &Path) -> Result<()> {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let s = f.CreateStream()?;
         s.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
-        encode(img, &windows::core::Interface::cast(&s)?)
+        let jpeg = path.extension().is_some_and(|e| e == "jpg");
+        encode(img, &windows::core::Interface::cast(&s)?, jpeg)
     }
 }
 
 /// PNG と DIB の両方を置き、貼り付け先を選ばないようにする。
-pub fn copy(img: &Image, owner: HWND) -> Result<()> {
+pub fn copy(img: &Image) -> Result<()> {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // クリップボードの持ち主になるだけの、見えない窓
+        let owner = CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)?;
+        let r = put_all(img, owner);
+        let _ = DestroyWindow(owner);
+        r
+    }
+}
+
+fn put_all(img: &Image, owner: HWND) -> Result<()> {
     unsafe {
         let put = |b: &[&[u8]]| -> Result<windows::Win32::Foundation::HGLOBAL> {
             let g = GlobalAlloc(GMEM_MOVEABLE, b.iter().map(|b| b.len()).sum())?;
@@ -84,7 +138,7 @@ pub fn copy(img: &Image, owner: HWND) -> Result<()> {
             Ok(g)
         };
         let s: IStream = CreateStreamOnHGlobal(Default::default(), true)?;
-        encode(img, &s)?;
+        encode(img, &s, false)?;
         let mut n = 0;
         s.Seek(0, windows::Win32::System::Com::STREAM_SEEK_END, Some(&mut n))?;
         s.Seek(0, STREAM_SEEK_SET, None)?;

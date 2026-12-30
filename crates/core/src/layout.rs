@@ -169,6 +169,8 @@ pub enum Arrange {
     #[default]
     Wipe,
     Side,
+    /// 上下に並べる。
+    Stack,
 }
 
 /// 小さく重ねる映像の位置。端からの余白を除いた範囲での割合。
@@ -277,6 +279,15 @@ pub fn compose(
                 let r = (!wipe.hidden).then(|| wipe_rect(cw, ch, s.0, s.1, wipe));
                 (Some(fit(all, m.0, m.1)), r)
             }
+            Arrange::Stack => {
+                // 幅を揃えて積み、全体を収める
+                let (a, b) = (m.1 / m.0, s.1 / s.0);
+                let gap = margin(cw, ch) / 2.0;
+                let w = ((ch - gap) / (a + b)).min(cw);
+                let (h1, h2) = (w * a, w * b);
+                let (x, y) = ((cw - w) / 2.0, (ch - h1 - gap - h2) / 2.0);
+                (Some(Rect::new(x, y, w, h1).round()), Some(Rect::new(x, y + h1 + gap, w, h2).round()))
+            }
             Arrange::Side => {
                 // 高さを揃えて並べ、全体を収める
                 let (a, b) = (m.0 / m.1, s.0 / s.1);
@@ -312,6 +323,16 @@ mod tests {
     }
     fn near(a: (f32, f32), b: (f32, f32)) -> bool {
         (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5
+    }
+
+    #[test]
+    fn stack_keeps_shapes_and_fits() {
+        for (cw, ch) in [(1000.0, 1600.0), (1600.0, 500.0)] {
+            let (a, b) = compose(cw, ch, Arrange::Stack, Some((1600.0, 900.0)), Some((900.0, 1600.0)), &Wipe::default());
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!((a.w / a.h - 16.0 / 9.0).abs() < 0.03 && (b.w / b.h - 9.0 / 16.0).abs() < 0.03);
+            assert!(a.bottom() <= b.y && a.y >= 0.0 && b.bottom() <= ch + 0.5 && a.w <= cw && a.x >= 0.0);
+        }
     }
 
     #[test]

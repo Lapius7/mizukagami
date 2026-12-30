@@ -50,3 +50,17 @@ pub fn log(line: impl AsRef<str>) {
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+
+/// 調査用: 区間ごとの最大値と、8 ms を超えた回数。
+pub static SPAN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+pub fn span(i: usize, t: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = receiver_core::clock::now_ns();
+    let d = (n - t) / 1000;
+    SPAN[i * 2].fetch_max(d, Relaxed);
+    if d > 5000 { SPAN[i * 2 + 1].fetch_add(1, Relaxed); }
+    n
+}
+pub fn spans() -> String {
+    ["lock", "draw", "present", "ui-open", "ui-draw", "ui-present", "decode", "wake"].iter().enumerate().map(|(i, n)| format!("{n} {:.1}/{} ", SPAN[i * 2].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0, SPAN[i * 2 + 1].swap(0, std::sync::atomic::Ordering::Relaxed))).collect()
+}

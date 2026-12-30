@@ -5,6 +5,8 @@ use crate::gfx::{Backdrop, Gpu};
 use crate::net::{Fail, Net};
 use crate::source::{Port, Source};
 use crate::stage::{Scene, Stage};
+use crate::side::Which;
+use crate::ui::deck::Deck;
 use crate::ui::kit::*;
 use crate::ui::model::*;
 use crate::ui::overlay::Overlay;
@@ -17,7 +19,7 @@ use receiver_core::clock::now_ns;
 use receiver_core::layout::{camera_crop, compose, side, window_size, Rect, View, Views};
 use receiver_core::pairing::Identity;
 use receiver_core::server::{Closed, DeviceInfo, Host, Sink, SourceId, Step};
-use receiver_core::settings::{Action, ArrangeKey, Back, Device, Key, Lang, Quality, Settings, Shape, Store};
+use receiver_core::settings::{safe, Action, ArrangeKey, Back, Buffer, Device, Key, Lang, Pin, Quality, Scaling, Settings, Shape, Store, Tab};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -36,6 +38,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod dock;
+mod look;
+mod rec;
+
 /// 試験のときだけ変える動き。普段はすべて既定のまま。
 pub struct Opts {
     pub dir: PathBuf,
@@ -53,16 +59,20 @@ pub struct Opts {
     pub one: Option<String>,
     /// `秒:操作` の並び。
     pub script: Vec<(f64, String)>,
+    /// Windows と一緒に起動した。通知領域で待つ設定なら、窓を出さない。
+    pub background: bool,
 }
 
 const WM_NOTE: u32 = WM_APP + 1;
 const WM_NET: u32 = WM_APP + 2;
 const WM_SHOW: u32 = WM_APP + 3;
+/// 別の版から、閉じるように頼まれた。
+const WM_LEAVE: u32 = WM_APP + 4;
 const CLASS: PCWSTR = w!("MizukagamiMain");
 /// 試験用の窓。使っている最中のアプリと取り違えないよう、別の名前にする。
 const CLASS_TEST: PCWSTR = w!("MizukagamiTest");
 
-enum Ev {
+pub enum Ev {
     Move(i32, i32),
     Leave,
     Down(i32, i32),
@@ -71,12 +81,18 @@ enum Ev {
     Right(i32, i32),
     Wheel(f32),
     Key(u16),
+    Char(u16),
     Resized,
     Dpi,
     Theme,
     Close,
+    Quit,
     Note,
     Net,
+    /// 通知領域の印を押した。`true` はメニュー。
+    Tray(bool),
+    /// 通知領域が作り直された。
+    TrayGone,
 }
 
 enum Note {
@@ -84,11 +100,18 @@ enum Note {
     Trust([u8; 32], String),
     Open(Arc<Source>),
     Step(Step),
+    Saved(rec::Saved),
+    Outputs(Vec<(String, String)>),
+    Folder(PathBuf),
+    Image(PathBuf),
+    /// 余白に敷く画像を読み終えた。
+    Photo(String, Option<Arc<crate::gfx::Target>>),
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
+    static ASIDE: RefCell<VecDeque<(Which, Ev)>> = const { RefCell::new(VecDeque::new()) };
     static ASPECT: Cell<f32> = const { Cell::new(0.0) };
     static FULL: Cell<bool> = const { Cell::new(false) };
     static CURSOR: Cell<Cursor> = const { Cell::new(Cursor::Arrow) };
@@ -98,6 +121,11 @@ thread_local! {
     static OVER: Cell<isize> = const { Cell::new(0) };
     /// 本体の窓が最後に動いた時刻。
     static MOVED: Cell<f64> = const { Cell::new(-1e9) };
+    /// 本体に添えた操作パネル(窓、左側か)。
+    static BESIDE: Cell<Option<(isize, bool)>> = const { Cell::new(None) };
+    /// 本体の窓で文字を入力している。
+    static TYPING: Cell<bool> = const { Cell::new(false) };
+    static TASKBAR: Cell<u32> = const { Cell::new(0) };
 }
 
 /// 受信側から届いたことを、画面のスレッドへ渡す。
@@ -160,13 +188,52 @@ fn mods() -> u8 {
 }
 
 /// モーダルな処理(窓の移動や大きさの変更)の間も、画面を進める。
-fn pump() {
+pub fn pump() {
     let _ = APP.try_with(|a| {
         if let Ok(mut a) = a.try_borrow_mut() {
             if let Some(a) = a.as_mut() {
                 a.pump();
             }
         }
+    });
+}
+/// 本体のほかの窓に届いた操作。
+pub fn push_side(w: Which, e: Ev) {
+    let _ = ASIDE.try_with(|q| q.borrow_mut().push_back((w, e)));
+}
+
+/// 利用者の画面の中か。
+fn on_screen(r: &RECT) -> bool {
+    let m = |i| unsafe { GetSystemMetrics(i) };
+    let (x, y) = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN));
+    r.right > r.left && r.bottom > r.top && r.right > x && r.bottom > y && r.left < x + m(SM_CXVIRTUALSCREEN) && r.top < y + m(SM_CYVIRTUALSCREEN)
+}
+/// 試験の窓が利用者の画面に入る前に、その場で終わる。
+pub fn guard(r: &RECT) {
+    if TEST.get() && on_screen(r) {
+        log(format!("test window would enter the screen: {},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
+        std::process::exit(9);
+    }
+}
+/// 試験の間、窓が画面に入っていないか、手前に出ていないかを見張る。
+fn watchman() {
+    unsafe extern "system" fn each(h: HWND, _: LPARAM) -> windows::core::BOOL {
+        let (mut pid, mut r, mut hid) = (0, RECT::default(), 0u32);
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != windows::Win32::System::Threading::GetCurrentProcessId() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return true.into();
+        }
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut hid as *mut _ as *mut _, 4);
+        let _ = GetWindowRect(h, &mut r);
+        if hid == 0 && on_screen(&r) || GetForegroundWindow() == h {
+            log(format!("test window on screen or in front: {},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
+            std::process::exit(9);
+        }
+        true.into()
+    }
+    std::thread::spawn(|| loop {
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(0)) };
+        std::thread::sleep(std::time::Duration::from_millis(10));
     });
 }
 fn push(e: Ev) {
@@ -204,6 +271,9 @@ unsafe fn moving(h: HWND, p: &WINDOWPOS) {
     let moves = p.flags.0 & SWP_NOMOVE.0 == 0 && (p.x, p.y) != (r.left, r.top);
     let sizes = p.flags.0 & SWP_NOSIZE.0 == 0 && (p.cx, p.cy) != (r.right - r.left, r.bottom - r.top);
     if moves || sizes {
+        let (x, y) = if p.flags.0 & SWP_NOMOVE.0 == 0 { (p.x, p.y) } else { (r.left, r.top) };
+        let (w, h) = if p.flags.0 & SWP_NOSIZE.0 == 0 { (p.cx, p.cy) } else { (r.right - r.left, r.bottom - r.top) };
+        guard(&RECT { left: x, top: y, right: x + w, bottom: y + h });
         MOVED.set(ms());
         let over = OVER.get();
         if over != 0 {
@@ -294,6 +364,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_WINDOWPOSCHANGED => {
             let r = DefWindowProcW(h, m, wp, l);
+            dock::follow_beside(h);
             // 大きさが変わったら、この場で描き直してから戻る。中身が遅れて付いてこない
             if MODAL.get() || (*(l.0 as *const WINDOWPOS)).flags.0 & SWP_NOSIZE.0 == 0 {
                 pump();
@@ -310,17 +381,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_SETTINGCHANGE => push(Ev::Theme),
         WM_SETCURSOR if (l.0 & 0xffff) as u32 == HTCLIENT => {
-            let c = match CURSOR.get() {
-                Cursor::Arrow => IDC_ARROW,
-                Cursor::Hand => IDC_HAND,
-                Cursor::Move => IDC_SIZEALL,
-                Cursor::SizeWE => IDC_SIZEWE,
-                Cursor::SizeNS => IDC_SIZENS,
-                Cursor::SizeNWSE => IDC_SIZENWSE,
-                Cursor::SizeNESW => IDC_SIZENESW,
-                Cursor::Text => IDC_IBEAM,
-            };
-            SetCursor(LoadCursorW(None, c).ok());
+            crate::side::cursor(CURSOR.get());
             return LRESULT(1);
         }
         WM_MOUSEMOVE => {
@@ -360,6 +421,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESUL
             push(Ev::Wheel((wp.0 >> 16) as i16 as f32 / 120.0));
             return zero;
         }
+        // 変換中のキーは IME が使う
+        WM_KEYDOWN if TYPING.get() && wp.0 as u16 == VK_PROCESSKEY.0 => {}
+        // Alt を使う割り当てで、警告音を鳴らさない
+        WM_SYSCHAR if wp.0 != 0x20 => return zero,
+        WM_CHAR => {
+            push(Ev::Char(wp.0 as u16));
+            return zero;
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             // 日本語入力が先に受け取ったキーは、番号が置き換わって届く。キーの場所から元の番号に戻す
             let code = if wp.0 as u16 == VK_PROCESSKEY.0 { MapVirtualKeyW((l.0 >> 16) as u32 & 0xff, MAPVK_VSC_TO_VK) as u16 } else { wp.0 as u16 };
@@ -391,10 +460,37 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESUL
             }
             if IsIconic(h).as_bool() {
                 let _ = ShowWindow(h, SW_RESTORE);
+            } else if !IsWindowVisible(h).as_bool() {
+                push(Ev::Tray(false));
             }
             let _ = SetForegroundWindow(h);
             return zero;
         }
+        WM_LEAVE => {
+            push(Ev::Quit);
+            return zero;
+        }
+        crate::side::WM_TRAY => {
+            match l.0 as u32 & 0xffff {
+                WM_LBUTTONUP => push(Ev::Tray(false)),
+                WM_RBUTTONUP | WM_CONTEXTMENU => push(Ev::Tray(true)),
+                _ => {}
+            }
+            return zero;
+        }
+        // Windows を終わらせるときは、録画を閉じるまで待ってもらう
+        WM_ENDSESSION if wp.0 != 0 => {
+            let _ = APP.try_with(|a| {
+                if let Ok(mut a) = a.try_borrow_mut() {
+                    if let Some(a) = a.as_mut() {
+                        a.record_stop(true);
+                        a.write();
+                    }
+                }
+            });
+            return zero;
+        }
+        m if m != 0 && m == TASKBAR.get() => push(Ev::TrayGone),
         _ => {}
     }
     DefWindowProcW(h, m, wp, l)
@@ -441,6 +537,8 @@ struct Glide {
     start: f64,
 }
 
+/// 計測の間隔。
+const EVERY: f64 = 1000.0;
 const GLIDE: f64 = 260.0;
 /// これより短い途切れでは、何も出さない(秒)。
 const AWAY: f32 = 0.5;
@@ -465,11 +563,16 @@ struct Before {
     crop: Option<[f32; 4]>,
 }
 
-/// 切り抜きの欄に出す、映像全体の絵。
+type PicKey = (u32, u64, View, u32, u32, [f32; 5]);
+
+/// 操作パネルに出す、映像の小さな絵。
+/// 描く装置と使う装置が違うので、2 枚を交互に使い、前の回に描き終えた方を見せる。
 #[derive(Default)]
 struct Thumb {
-    comp: Option<crate::gfx::Compositor>,
-    shown: Option<(u32, u64, View, u32, u32)>,
+    shown: Option<Arc<crate::gfx::Target>>,
+    drawn: Option<Arc<crate::gfx::Target>>,
+    key: Option<PicKey>,
+    ready: bool,
     at: f64,
 }
 
@@ -529,9 +632,45 @@ pub struct App {
     /// 1 台が終わった後の、残った映像の形。窓を急に変えないために使う。
     frozen: Option<Option<(f32, f32)>>,
     undo: Vec<Before>,
-    thumb: Thumb,
+    /// 端末ごとの、(いまの見せ方, 切り抜く前)の絵。
+    pics: [[Thumb; 2]; 2],
+    comp: Option<crate::gfx::Compositor>,
     quit: bool,
     start: f64,
+    /// 操作パネルの中身と、出している形、別の窓にしたときの窓。
+    deck: Deck,
+    seat: dock::Seat,
+    side: Option<crate::side::Pane>,
+    front: bool,
+    prefs: Option<dock::Set>,
+    page_was: crate::ui::prefs::Page,
+    /// 本体のほかの窓も描き直す。
+    news: bool,
+    write_at: Option<f64>,
+    /// プロファイルから変わったかを、確かめ直す。
+    check: bool,
+    /// プロファイルを手で選んだ。すべての端末が切れるまで、勝手に変えない。
+    manual: bool,
+    trash: Option<(usize, bool, receiver_core::profile::Profile)>,
+    rec: Option<rec::Rec>,
+    ring: Option<rec::Replay>,
+    /// 映り始めた時刻。
+    live_at: Option<f64>,
+    /// つながったら録画する。
+    auto: bool,
+    small: Option<dock::Home>,
+    icon: bool,
+    startup: crate::side::Startup,
+    videos: Option<PathBuf>,
+    /// 余白に敷く画像(場所、絵)。
+    photo: (String, Option<Arc<crate::gfx::Target>>),
+    /// つなぎ直しが要る設定が変わった。映していなければすぐ、映していれば終わってから始め直す。
+    relink: bool,
+    levels_at: f64,
+    listen_at: f64,
+    half: Option<u16>,
+    /// 毎回番号を求める設定で、いま通している端末。
+    pass: Option<f64>,
 }
 
 /// 同じ設定を 2 つの版で同時に使わないよう、動くのは 1 つだけにする。
@@ -584,6 +723,8 @@ unsafe fn only(name: &str, class: PCWSTR, test: bool, said: &mut Vec<&'static st
     // 強制終了はしない。向こうが設定を書き終えて閉じるのを待つ
     let p = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();
     if let Some(h) = other {
+        // 閉じても通知領域に残る設定の版には、終わるように頼む。知らない版は、次の「閉じる」で終わる
+        let _ = PostMessageW(Some(h), WM_LEAVE, WPARAM(0), LPARAM(0));
         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     if let Some(p) = p {
@@ -697,7 +838,7 @@ pub fn run(o: Opts) {
         let none = 0xfffffffeu32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
         // 前に閉じたときの大きさと場所に戻す。その場所の画面がなくなっていたら、中央に出す
-        let last = set.place.filter(|p| (120..20_000).contains(&p[2]) && (90..20_000).contains(&p[3]));
+        let last = set.place.filter(|_| set.keep_place).filter(|p| (120..20_000).contains(&p[2]) && (90..20_000).contains(&p[3]));
         let area = last.map_or(1120.0 * 630.0 * dpi * dpi, |p| p[2] as f32 * p[3] as f32);
         let seat = last.map(|p| RECT { left: p[0], top: p[1], right: p[0].saturating_add(p[2]), bottom: p[1].saturating_add(p[3]) }).filter(|_| o.test.is_none());
         let screen = seat.map(|r| MonitorFromRect(&r, MONITOR_DEFAULTTONULL)).filter(|m| !m.is_invalid());
@@ -718,20 +859,16 @@ pub fn run(o: Opts) {
         let words = Words(ja);
         let key = Identity::from_seed(&set.seed);
         let hevc = set.hevc && crate::decode::has_hevc();
-        let (pw, ph, fps) = match set.quality {
-            Quality::Fast => (1920, 1080, 60),
-            Quality::Fine => (3840, 2160, 60),
-            Quality::Custom => (set.width, set.height, set.fps),
-        };
-        log(format!("asking for {pw}x{ph} at {fps} fps, h265={hevc}, pin={}", set.pin));
+        let (pw, ph, fps) = ask(&set);
+        log(format!("asking for {pw}x{ph} at {fps} fps, h265={hevc}, pin={}", set.pin.key()));
         let id = set.device_id;
         let pi = format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4000-8000-{}", id[0], id[1], id[2], id[3], id[4], id[5], id.map(|b| format!("{b:02x}")).concat());
-        let profile = Arc::new(RwLock::new(Profile { name: set.name.clone(), device_id: id, pi, public_key: key.public(), pin: set.pin, hevc, width: pw, height: ph, fps }));
+        let profile = Arc::new(RwLock::new(Profile { name: set.name.clone(), device_id: id, pi, public_key: key.public(), pin: set.pin != Pin::Off, hevc, width: pw, height: ph, fps }));
         let wake = Arc::new(Event::new());
         let desk = Arc::new(Desk {
             hwnd: hwnd.0 as isize,
             notes: Mutex::default(),
-            trusted: RwLock::new(set.trusted.iter().map(|t| t.0).collect()),
+            trusted: RwLock::new(known(&set)),
             gpu: gpu.clone(),
             wake: wake.clone(),
             output: Mutex::new(if o.test.is_some() && !o.speaker { SILENT.into() } else { set.output.clone() }),
@@ -742,6 +879,7 @@ pub fn run(o: Opts) {
             arrange: set.arrange.into(),
             wipe: set.wipe,
             back: Backdrop::Black,
+            finish: Default::default(),
             sources: [None, None],
             smooth: set.smooth,
             animate: !set.reduce_motion && !system_still(),
@@ -790,8 +928,24 @@ pub fn run(o: Opts) {
             stats_shared: set.stats_shared,
             pin: None,
             hint: None,
-            frameless: false,
+            frameless: set.frameless,
             panel: None,
+            deck: false,
+            deck_open: false,
+            bar: set.bar.clone(),
+            hide_after: set.hide_after,
+            stats_items: set.stats_items,
+            stats_corner: set.stats_corner,
+            stats_scale: set.stats_scale,
+            profiles: vec![],
+            profile: 0,
+            view: (px.0 as f32, px.1 as f32),
+            solo: None,
+            replay: None,
+            changed: false,
+            outputs: vec![(String::new(), words.t("Windows の既定", "Windows default").into())],
+            saved: vec![],
+            folder: PathBuf::new(),
             undo: false,
             keys: Action::ALL.iter().zip(&set.keys).map(|(a, k)| (*a, key_name(*k, words))).collect(),
         };
@@ -827,7 +981,7 @@ pub fn run(o: Opts) {
             drawn: 0.0,
             last: Default::default(),
             stats_at: 0.0,
-            log_at: ms() + 10_000.0,
+            log_at: ms() + 3_000.0,
             glide: None,
             before: None,
             shape: None,
@@ -836,18 +990,62 @@ pub fn run(o: Opts) {
             lost: HashMap::new(),
             frozen: None,
             undo: vec![],
-            thumb: Thumb::default(),
+            pics: Default::default(),
+            comp: None,
             quit: false,
             start: ms(),
+            deck: Deck::new(),
+            seat: dock::Seat::Off,
+            side: None,
+            front: false,
+            prefs: None,
+            page_was: crate::ui::prefs::Page::Picture,
+            news: false,
+            write_at: None,
+            check: true,
+            manual: false,
+            trash: None,
+            rec: None,
+            ring: None,
+            live_at: None,
+            auto: false,
+            small: None,
+            icon: false,
+            startup: crate::side::Startup::new(o.test.is_some().then_some(o.dir.as_path())),
+            videos: crate::side::videos(),
+            photo: Default::default(),
+            relink: false,
+            levels_at: 0.0,
+            listen_at: 0.0,
+            half: None,
+            pass: None,
             o,
         };
-        app.save();
+        app.write();
         app.theme();
         if app.set.topmost {
             app.topmost(true);
         }
+        if app.set.frameless {
+            app.frame();
+        }
+        TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        app.tray(false);
+        app.photograph();
+        if app.startup.get() {
+            // exe の場所や版が変わっていても、次から正しく起動する
+            app.startup.set(true);
+        }
         app.pump();
-        let _ = ShowWindow(hwnd, if app.o.test.is_some() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
+        if app.o.test.is_some() {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            guard(&r);
+            watchman();
+        }
+        if !(app.o.background && app.icon) {
+            let _ = ShowWindow(hwnd, if app.o.test.is_some() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
+        }
         app.connect();
         let mut handle = HANDLE::default();
         let r = windows::Win32::NetworkManagement::IpHelper::NotifyUnicastIpAddressChange(
@@ -885,8 +1083,15 @@ pub fn run(o: Opts) {
             let _ = windows::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2(handle);
         }
         let mut app = APP.with(|a| a.borrow_mut().take()).unwrap();
-        app.seat();
-        app.save();
+        app.record_stop(true);
+        app.ring_stop();
+        app.note_float();
+        app.place();
+        app.write();
+        if app.icon && app.o.test.is_none() {
+            crate::side::tray(app.hwnd, false);
+        }
+        (app.side, app.prefs) = (None, None);
         if let Some(h) = app.over {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -899,7 +1104,13 @@ pub fn run(o: Opts) {
 }
 
 impl App {
+    /// 設定を書く。続けて変えている間は、まとめて 1 回にする。
     fn save(&mut self) {
+        self.check = true;
+        self.write_at.get_or_insert(ms() + 400.0);
+    }
+    fn write(&mut self) {
+        self.write_at = None;
         let t = self.set.to_store().text();
         if t != self.saved {
             let p = self.o.dir.join("settings.txt");
@@ -910,31 +1121,155 @@ impl App {
         }
     }
 
+    /// 画面の内容が変わった。ほかの窓も一緒に描き直す。
+    fn stir(&mut self) {
+        self.dirty = true;
+        self.news = true;
+    }
+
+    fn change(&mut self, f: impl FnOnce(&mut Settings)) {
+        let mut s = self.set.clone();
+        f(&mut s);
+        self.apply(s);
+    }
+
+    /// 設定を入れ替え、変わった所だけをその場で反映する。設定の窓、操作パネル、ショートカットのどこから変えても、ここを通る。
+    fn apply(&mut self, new: Settings) {
+        if new == self.set {
+            return;
+        }
+        let old = std::mem::replace(&mut self.set, new);
+        let n = &self.set;
+        let look = (old.theme, old.reduce_motion) != (n.theme, n.reduce_motion);
+        let lang = old.lang != n.lang;
+        let keys = old.keys != n.keys;
+        let offer = (&old.name, old.pin, old.hevc, ask(&old)) != (&n.name, n.pin, n.hevc, ask(n));
+        let link = (&old.adapter, old.port) != (&n.adapter, n.port);
+        let trust = old.trusted != n.trusted || old.pin != n.pin;
+        let voices = old.devices != n.devices || (old.master, old.buffer, old.sub_muted) != (n.master, n.buffer, n.sub_muted);
+        let output = old.output != n.output;
+        let (top, frame, tray) = (old.topmost != n.topmost, old.frameless != n.frameless, old.tray != n.tray);
+        let photo = (old.back, &old.back_image) != (n.back, &n.back_image);
+        let (ring, record) = (old.replay != n.replay, old.record != n.record);
+        let hide = old.hide_settings != n.hide_settings;
+        self.stir();
+        self.save();
+        if lang {
+            self.m.w = Words(japanese(self.set.lang));
+        }
+        if keys || lang {
+            self.name_keys();
+        }
+        if look {
+            self.theme();
+        }
+        if look || lang || hide {
+            self.prefs_look();
+        }
+        if lang {
+            self.heard_again();
+        }
+        if offer {
+            let (w, h, fps) = ask(&self.set);
+            {
+                let mut p = self.profile.write().unwrap();
+                (p.name, p.pin, p.hevc, p.width, p.height, p.fps) = (self.set.name.clone(), self.set.pin != Pin::Off, self.set.hevc && crate::decode::has_hevc(), w, h, fps);
+            }
+            self.m.name = self.set.name.clone();
+            if let Some(m) = self.net.as_ref().and_then(|n| n.mdns.as_ref()) {
+                m.refresh();
+            }
+        }
+        self.relink |= link;
+        if trust {
+            *self.desk.trusted.write().unwrap() = known(&self.set);
+        }
+        if voices {
+            self.voices();
+        }
+        if output && (self.o.test.is_none() || self.o.speaker) {
+            *self.desk.output.lock().unwrap() = self.set.output.clone();
+            self.sources.iter().for_each(|s| s.voice.set_output(&self.set.output));
+        }
+        if top {
+            self.topmost(self.set.topmost || self.m.mini);
+        }
+        if frame {
+            self.frame();
+        }
+        if tray {
+            self.tray(false);
+        }
+        if photo {
+            self.photograph();
+        }
+        if ring {
+            self.ring_stop();
+        }
+        if record {
+            self.wire();
+        }
+    }
+
+    fn name_keys(&mut self) {
+        let w = self.m.w;
+        self.m.keys = Action::ALL.iter().zip(&self.set.keys).map(|(a, k)| (*a, key_name(*k, w))).collect();
+    }
+    /// 言葉を変えたとき、選択肢の名前も作り直す。
+    fn heard_again(&mut self) {
+        let w = self.m.w;
+        if let Some(o) = self.m.outputs.first_mut() {
+            o.1 = w.t("Windows の既定", "Windows default").into();
+        }
+        self.choices();
+    }
+
+    /// 余白に敷く画像を読む。大きな画像でも、画面を待たせない。
+    fn photograph(&mut self) {
+        let p = self.set.back_image.clone();
+        if self.set.back != Back::Image || p.is_empty() || self.photo.0 == p {
+            return;
+        }
+        self.photo = (p.clone(), None);
+        let desk = self.desk.clone();
+        std::thread::spawn(move || {
+            crate::thread_role(crate::Role::Work);
+            let t = crate::shot::load(&desk.gpu, std::path::Path::new(&p));
+            if let Err(e) = &t {
+                log(format!("background image: {:08x}", e.code().0));
+            }
+            desk.send(Note::Photo(p, t.ok().map(Arc::new)));
+        });
+    }
+
+    /// 押したキーに割り当てた操作。
+    fn bound(&self, k: Key) -> Option<Cmd> {
+        if k.code == 0 {
+            return None;
+        }
+        let a = self.set.keys.iter().position(|q| *q == k).map(|i| Cmd::Do(Action::ALL[i]));
+        a.or_else(|| self.set.profiles.iter().find(|p| p.key == k).map(|p| Cmd::Pro(Pro::Use(p.id))))
+    }
+
     /// 次の起動で戻せるよう、窓の場所と大きさを覚える。
-    fn seat(&mut self) {
-        unsafe {
-            let (mut p, mut r) = (WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() }, RECT::default());
-            let _ = GetWindowRect(self.hwnd, &mut r);
-            if let Some(b) = self.before {
-                r = b.rcNormalPosition;
-            } else if IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
-                let _ = GetWindowPlacement(self.hwnd, &mut p);
-                r = p.rcNormalPosition;
-            }
-            if r.right > r.left && r.bottom > r.top {
-                self.set.place = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
-            }
+    fn place(&mut self) {
+        if let Some(r) = self.home().filter(|_| !self.hidden() || self.set.place.is_none()) {
+            self.set.place = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
         }
     }
 
     fn topmost(&mut self, on: bool) {
         self.m.topmost = on;
+        self.stir();
         let z = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
         // 重ねた窓が見えているときに頼むと、重ねた窓だけが手前になることがある。先に 2 つを別々に移す
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         unsafe {
             let r = SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, flags);
             if let Some(h) = self.over {
+                let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, flags);
+            }
+            for h in [self.side.as_ref().map(|p| p.hwnd), self.prefs.as_ref().map(|p| p.pane.hwnd)].into_iter().flatten() {
                 let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, flags);
             }
             let got = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
@@ -977,7 +1312,7 @@ impl App {
         let host: Arc<dyn Host> = self.desk.clone();
         let r = match self.o.test {
             Some(p) => Net::local(p, self.o.mdns, &self.profile, &self.key, host),
-            None => Net::start(&self.set.adapter, &self.profile, &self.key, host),
+            None => Net::start(&self.set.adapter, self.set.port, &self.profile, &self.key, host),
         };
         self.m.problem = match &r {
             Ok(n) if n.mdns.is_none() && self.o.test.is_none() => Some(Problem::Discovery),
@@ -988,7 +1323,7 @@ impl App {
         self.m.wired = r.as_ref().is_ok_and(|n| n.adapter.as_ref().is_some_and(|a| a.wired));
         self.m.network = if self.m.wired { "lan".into() } else { String::new() };
         self.net = r.ok();
-        self.dirty = true;
+        self.stir();
     }
 
     fn toast(&mut self, text: String, tone: Tone, action: Option<(String, Cmd)>) {
@@ -1015,16 +1350,35 @@ impl App {
             at(now + 4.0);
         }
         if !self.sources.is_empty() {
-            at(self.stats_at + self.every());
+            at(self.stats_at + EVERY);
+        }
+        for p in [self.side.as_ref(), self.prefs.as_ref().map(|p| &p.pane)].into_iter().flatten() {
+            if p.dirty {
+                at(p.drawn + 8.0);
+            }
+            if let Some(d) = p.draw_at {
+                at(d.max(p.drawn + 8.0));
+            }
+        }
+        if let Some(t) = self.write_at {
+            at(t);
+        }
+        if self.rec.is_some() || self.ring.is_some() || self.set.replay > 0 && self.live_at.is_some() || self.auto {
+            at(now + 250.0);
+        }
+        if self.m.deck_open && !self.sources.is_empty() {
+            if !self.deck.want.is_empty() {
+                at(self.pics.iter().flatten().filter(|t| t.at > 0.0).map(|t| t.at + 33.0).fold(now + 33.0, f64::min).max(now + 1.0));
+            }
+            if self.deck.lively(&self.set) {
+                at(self.levels_at + 33.0);
+            }
         }
         if let Some(n) = self.net_at {
             at(n);
         }
         if let Some(s) = self.o.script.first() {
             at(self.start + s.0 * 1000.0);
-        }
-        if self.m.panel.is_some() {
-            at(self.thumb.at + 33.0);
         }
         if !self.lost.is_empty() {
             at(now + 100.0);
@@ -1037,15 +1391,6 @@ impl App {
             at(self.start + self.o.seconds * 1000.0);
         }
         (t - now).clamp(0.0, 60_000.0).ceil() as u32
-    }
-
-    /// 計測の間隔。表示しないときは、記録に使う分だけ数える。
-    fn every(&self) -> f64 {
-        if self.m.stats {
-            500.0
-        } else {
-            1000.0
-        }
     }
 
     fn pump(&mut self) {
@@ -1061,9 +1406,26 @@ impl App {
                 break;
             }
         }
+        for _ in 0..256 {
+            let Some((w, e)) = ASIDE.with(|q| q.borrow_mut().pop_front()) else { break };
+            self.aside(w, e);
+        }
         self.glide();
         self.watch(now);
         self.sync();
+        if std::mem::take(&mut self.check) {
+            self.names();
+        }
+        self.seat_deck();
+        if self.write_at.is_some_and(|t| now >= t) {
+            self.write();
+        }
+        if self.relink && self.sources.is_empty() {
+            self.relink = false;
+            log("connection settings changed");
+            self.connect();
+        }
+        self.rings(now);
         if self.net_at.is_some_and(|t| now >= t) {
             self.net_at = None;
             let same = match (&self.net, crate::net::choose(&crate::net::adapters(), &self.set.adapter)) {
@@ -1083,16 +1445,56 @@ impl App {
         if self.o.test.is_some() && now >= self.start + self.o.seconds * 1000.0 {
             self.quit = true;
         }
-        if !self.sources.is_empty() && now >= self.stats_at + self.every() || now >= self.log_at {
+        if !self.sources.is_empty() && now >= self.stats_at + EVERY || now >= self.log_at {
             self.measure(now);
         }
-        self.whole(now);
+        self.pictures(now);
+        self.levels(now);
         let n = self.m.toasts.len();
         self.m.toasts.retain(|t| t.until > now);
         self.dirty |= self.m.toasts.len() != n;
         let due = self.draw_at.is_some_and(|t| now >= t);
         if (self.dirty || due) && now - self.drawn >= 3.0 {
             self.draw();
+        }
+        if std::mem::take(&mut self.news) {
+            for p in [self.side.as_mut(), self.prefs.as_mut().map(|p| &mut p.pane)].into_iter().flatten() {
+                p.dirty = true;
+            }
+        }
+        let ready = |p: &crate::side::Pane| (p.dirty || p.draw_at.is_some_and(|t| now >= t)) && now - p.drawn >= 7.0;
+        if self.side.as_ref().is_some_and(ready) {
+            self.draw_deck(now);
+        }
+        if self.prefs.as_ref().is_some_and(|p| ready(&p.pane)) {
+            self.draw_prefs(now);
+        }
+        if (self.prefs.is_some() || self.m.deck_open && self.set.tab == Tab::Sound) && now - self.listen_at > 5000.0 {
+            self.listen();
+        }
+    }
+
+    /// 音の目盛りを動かす。
+    fn levels(&mut self, now: f64) {
+        if !self.m.deck_open || !self.deck.lively(&self.set) || now - self.levels_at < 32.0 {
+            return;
+        }
+        self.levels_at = now;
+        let mut moved = false;
+        for (f, s) in self.m.feeds.iter_mut().flatten().zip(&self.sources) {
+            let l = s.voice.level();
+            moved |= (0..2).any(|i| (l[i] - f.level[i]).abs() > 0.002);
+            f.level = l;
+        }
+        if moved {
+            self.redeck();
+        }
+    }
+    /// 操作パネルだけを描き直す。
+    fn redeck(&mut self) {
+        match &mut self.side {
+            Some(p) => p.dirty = true,
+            None => self.dirty |= self.m.deck,
         }
     }
 
@@ -1131,15 +1533,24 @@ impl App {
             Ev::Wheel(d) => i.wheel += d,
             Ev::Key(c) => {
                 let m = mods();
-                let hit = self.set.keys.iter().position(|q| *q == Key { code: c, mods: m });
-                // Tab で部品を選んでいる間と、切り抜きの欄を開いている間は、矢印を部品に渡す
-                let arrow = self.ui.focus != 0 && (self.ui.ring || self.m.panel.is_some()) && (0x25..=0x28).contains(&c);
-                match hit.map(|i| Action::ALL[i]).filter(|a| READY.contains(a) && !arrow) {
-                    Some(a) => self.run(Cmd::Do(a)),
-                    None => self.ui.input.keys.push(Press { code: c, mods: m }),
+                if self.ui.typing() {
+                    if c == 0x56 && m == 1 {
+                        let t = if self.o.test.is_some() { None } else { crate::side::paste(self.hwnd) };
+                        self.ui.input.text.extend(t);
+                    } else {
+                        self.ui.input.keys.push(Press { code: c, mods: m });
+                    }
+                } else {
+                    // Tab で部品を選んでいる間と、操作パネルを重ねている間は、矢印を部品に渡す
+                    let arrow = self.ui.focus != 0 && (self.ui.ring || self.m.deck) && (0x25..=0x28).contains(&c);
+                    match self.bound(Key { code: c, mods: m }).filter(|_| !arrow && self.ui.popup.is_none()) {
+                        Some(c) => self.run(c),
+                        None => self.ui.input.keys.push(Press { code: c, mods: m }),
+                    }
                 }
             }
             Ev::Resized => {
+                self.save();
                 if !self.m.full && !unsafe { IsZoomed(self.hwnd) }.as_bool() {
                     let mut r = RECT::default();
                     let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
@@ -1149,8 +1560,21 @@ impl App {
             Ev::Dpi => {
                 self.dpi = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
             }
-            Ev::Theme => self.theme(),
-            Ev::Close => self.quit = true,
+            Ev::Char(c) => {
+                if self.ui.typing() {
+                    let t = crate::side::join(&mut self.half, c);
+                    self.ui.input.text.push_str(&t);
+                }
+            }
+            Ev::Theme => {
+                self.theme();
+                self.prefs_look();
+            }
+            Ev::Close => self.close(),
+            Ev::Quit => self.quit = true,
+            Ev::Tray(false) => self.appear(true),
+            Ev::Tray(true) => self.tray_menu(),
+            Ev::TrayGone => self.tray(true),
             Ev::Note => self.notes(),
             Ev::Net => self.net_at = Some(ms() + 1500.0),
         }
@@ -1177,6 +1601,8 @@ impl App {
                         self.toast(s.into(), Tone::Bad, None);
                     }
                 },
+                // 毎回番号を求める設定では覚えず、切れたら通さない
+                Note::Trust(..) if self.set.pin == Pin::Always => self.pass = Some(ms()),
                 Note::Trust(k, name) => {
                     self.set.trusted.push((k, name));
                     // 覚える端末の数には上限を設ける
@@ -1184,12 +1610,36 @@ impl App {
                         self.set.trusted.remove(0);
                     }
                     self.save();
+                    self.stir();
+                }
+                Note::Saved(s) => self.saved(s),
+                Note::Outputs(l) => self.heard(l),
+                Note::Folder(p) => self.change(|s| s.folder = p.to_string_lossy().into_owned()),
+                Note::Image(p) => self.change(|s| {
+                    s.back = Back::Image;
+                    s.back_image = p.to_string_lossy().into_owned();
+                }),
+                Note::Photo(p, t) => {
+                    if self.photo.0 == p {
+                        if t.is_none() {
+                            let w = self.m.w;
+                            self.toast(w.t("画像を読めませんでした", "Can’t read the image").into(), Tone::Bad, Some((w.t("選び直す", "Choose another").into(), Cmd::PickImage)));
+                        }
+                        self.photo.1 = t;
+                        self.dirty = true;
+                    }
                 }
                 Note::Open(s) => {
                     self.paired = -1e9;
-                    let d = self.set.devices.entry(safe(&s.device.id)).or_insert_with(Device::default);
+                    let me = safe(&s.device.id);
+                    let fresh = !self.set.devices.contains_key(&me);
+                    let d = self.set.devices.entry(me.clone()).or_insert_with(Device::default);
                     d.name = s.device.name.clone();
                     let main = d.main;
+                    if self.sources.is_empty() {
+                        self.auto = self.set.record_auto;
+                    }
+                    let back = self.sources.iter().any(|o| o.key == s.key);
                     if self.sources.len() == 2 && !self.sources.iter().any(|o| o.key == s.key) {
                         // 別の端末が来たら、戻るのを待っている方の場所を空ける
                         if let Some(i) = self.sources.iter().position(|o| o.over()) {
@@ -1216,8 +1666,15 @@ impl App {
                     }
                     // 隠したままつなぎ直すと、映っていないことに気づけない。つながったら必ず見せる
                     self.m.wipe.hidden = false;
+                    if !back {
+                        let i = self.sources.iter().position(|s| safe(&s.device.id) == me).unwrap_or(0);
+                        self.suit(i, fresh);
+                    }
+                    self.wire();
                     self.voices();
                     self.save();
+                    self.stir();
+                    self.appear(false);
                 }
             }
         }
@@ -1235,8 +1692,7 @@ impl App {
             false
         });
         if !gone.is_empty() {
-            // どちらの映像を直していたかが変わるので、いったん閉じる
-            self.m.panel = None;
+            self.m.solo = None;
             // 終わった接続が片付くまでの間を、待たせていると取り違えない
             self.links.1 = ms();
             self.frozen = (!self.sources.is_empty()).then_some(None);
@@ -1251,6 +1707,10 @@ impl App {
             }
             self.voices();
         }
+        if self.sources.is_empty() {
+            self.manual = false;
+            self.live_at = None;
+        }
         self.awake();
     }
 
@@ -1258,8 +1718,8 @@ impl App {
         self.sources.get(i).and_then(|s| self.set.devices.get(&safe(&s.device.id))).cloned().unwrap_or_default()
     }
     fn edit(&mut self, i: usize, f: impl FnOnce(&mut Device)) {
-        if let Some(s) = self.sources.get(i) {
-            f(self.set.devices.entry(safe(&s.device.id)).or_default());
+        if let Some(k) = self.sources.get(i).map(|s| safe(&s.device.id)) {
+            self.change(|s| f(s.device_mut(&k)));
         }
     }
     /// 端末の画面が、縦長なら 0、横長なら 1。
@@ -1288,50 +1748,73 @@ impl App {
         self.m.feeds.iter().rposition(|f| self.ui.input.inside && f.as_ref().and_then(|f| f.rect).is_some_and(|r| r.contains(a.0 * k, a.1 * k)))
     }
 
-    /// 切り抜きの欄に、切り抜く前の絵を用意する。
-    fn whole(&mut self, now: f64) {
-        let Some((i, w, h)) = self.overlay.want.filter(|w| self.m.panel == Some(w.0)) else {
-            self.thumb.shown = None;
-            return;
-        };
-        if now - self.thumb.at < 32.0 || w == 0 || h == 0 {
+    /// 操作パネルに出す、映像の小さな絵を用意する。
+    fn pictures(&mut self, now: f64) {
+        if !self.m.deck_open || self.deck.want.is_empty() {
             return;
         }
-        let Some((s, f)) = self.sources.get(i).and_then(|s| Some((s.id, s.picture()?))) else { return };
-        let v = self.device(i).views[side(f.info.width as f32, f.info.height as f32)];
-        let v = View { turns: v.turns, mirror: v.mirror, ..View::default() };
-        self.thumb.at = now;
-        let key = Some((s, f.at.seq, v, w, h));
-        let Some(feed) = self.m.feeds[i].as_mut().filter(|f| self.thumb.shown != key || f.thumb.is_none()) else { return };
-        let gpu = &self.desk.gpu;
-        let r = (|| -> windows::core::Result<()> {
-            if self.thumb.comp.is_none() {
-                self.thumb.comp = Some(crate::gfx::Compositor::new(gpu)?);
+        let mut fresh = false;
+        for (i, raw, w, h) in self.deck.want.clone() {
+            if w == 0 || h == 0 {
+                continue;
             }
-            let t = match feed.thumb.take().filter(|t| (t.w, t.h) == (w, h)) {
-                Some(t) => t,
-                None => Arc::new(gpu.target(w, h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM)?),
-            };
-            let l = crate::gfx::Layer { frame: &f, view: v, rect: Rect::new(0.0, 0.0, w as f32, h as f32), radius: 0.0, alpha: 1.0, edge: None, soft: None };
-            self.thumb.comp.as_ref().unwrap().draw(gpu, &t.rtv, w as f32, h as f32, Backdrop::Black, &[l], None);
-            feed.thumb = Some(t);
-            Ok(())
-        })();
-        if let Err(e) = r {
-            log(format!("crop picture: {:08x}", e.code().0));
+            let Some((s, f)) = self.sources.get(i).and_then(|s| Some((s.id, s.picture()?))) else { continue };
+            let d = self.device(i);
+            let v = d.views[side(f.info.width as f32, f.info.height as f32)];
+            let v = if raw { View { turns: v.turns, mirror: v.mirror, ..View::default() } } else { v };
+            let key = Some((s, f.at.seq, v, w, h, d.tone));
+            let t = &mut self.pics[i][raw as usize];
+            // 枠を直している絵は速く、一覧の絵は控えめに
+            if now - t.at < if raw { 32.0 } else { 66.0 } {
+                continue;
+            }
+            if std::mem::take(&mut t.ready) {
+                std::mem::swap(&mut t.shown, &mut t.drawn);
+                t.at = now;
+                fresh = true;
+            }
+            if t.key != key {
+                let gpu = &self.desk.gpu;
+                let r = (|| -> windows::core::Result<()> {
+                    if self.comp.is_none() {
+                        self.comp = Some(crate::gfx::Compositor::new(gpu)?);
+                    }
+                    let to = match t.drawn.take().filter(|t| (t.w, t.h) == (w, h) && Arc::strong_count(t) == 1) {
+                        Some(t) => t,
+                        None => Arc::new(gpu.shared(w, h)?),
+                    };
+                    let finish = crate::gfx::Finish { tone: d.tone, ..Default::default() };
+                    let l = crate::gfx::Layer { frame: &f, view: v, rect: Rect::new(0.0, 0.0, w as f32, h as f32), radius: 0.0, alpha: 1.0, finish, soft: None };
+                    self.comp.as_ref().unwrap().draw(gpu, &to.rtv, w as f32, h as f32, &Backdrop::Black, &[l], None);
+                    unsafe { gpu.ctx.Flush() };
+                    t.drawn = Some(to);
+                    t.ready = true;
+                    Ok(())
+                })();
+                if let Err(e) = r {
+                    log(format!("small picture: {:08x}", e.code().0));
+                }
+                (t.key, t.at) = (key, now);
+            }
+            if let Some(m) = &mut self.m.feeds[i] {
+                *(if raw { &mut m.thumb } else { &mut m.pic }) = t.shown.clone();
+            }
         }
-        self.thumb.shown = key;
-        self.dirty = true;
+        if fresh {
+            self.redeck();
+        }
     }
 
     fn muted(&self, i: usize) -> bool {
-        self.device(i).muted.unwrap_or(i == 1)
+        self.device(i).muted.unwrap_or(i == 1 && self.set.sub_muted)
     }
     fn voices(&mut self) {
         for (i, s) in self.sources.iter().enumerate() {
             let d = self.device(i);
-            s.voice.set(d.volume, self.muted(i));
-            s.set_delay(d.delay_ms);
+            let off = self.muted(i) || self.m.solo.is_some_and(|s| s != i);
+            let hold = Buffer::ALL.iter().position(|b| *b == self.set.buffer).unwrap_or(1) as u32;
+            s.voice.set_all(d.volume, off, d.balance, self.set.master, hold);
+            s.set_delay(d.delays());
         }
     }
 
@@ -1354,12 +1837,16 @@ impl App {
         let s = self.sources.remove(i);
         self.lost.remove(&s.key);
         log(format!("source {} did not come back", s.id));
-        self.m.panel = None;
+        self.m.solo = None;
         self.frozen = (!self.sources.is_empty()).then_some(None);
         let t = format!("{}{}", s.device.name, self.m.w.t(" は戻りませんでした。端末の「画面ミラーリング」で選び直すと映ります", " did not come back. Choose this PC again in Screen Mirroring"));
         self.toast(t, Tone::Info, None);
         if let Some(t) = self.m.toasts.last_mut() {
             t.until += 5000.0;
+        }
+        if self.sources.is_empty() {
+            self.manual = false;
+            self.live_at = None;
         }
         self.voices();
         self.awake();
@@ -1399,6 +1886,20 @@ impl App {
     /// 受信の状態と窓の大きさを、画面と表示に反映する。
     fn sync(&mut self) {
         self.sync_size();
+        // 毎回番号を求める設定では、切れた端末をもう一度通さない。番号が合ってからつながるまでの間は待つ
+        if self.pass.is_some_and(|t| self.sources.is_empty() && ms() - t > 60_000.0) {
+            self.pass = None;
+            *self.desk.trusted.write().unwrap() = known(&self.set);
+        }
+        let s = &self.set;
+        let m = &mut self.m;
+        m.arrange = s.arrange;
+        m.wipe = receiver_core::layout::Wipe { hidden: m.wipe.hidden, ..s.wipe };
+        (m.stats, m.stats_shared, m.stats_items, m.stats_corner, m.stats_scale) = (s.stats, s.stats_shared, s.stats_items, s.stats_corner, s.stats_scale);
+        (m.hide_after, m.frameless) = (s.hide_after, s.frameless);
+        if m.bar != s.bar {
+            m.bar = s.bar.clone();
+        }
         let live = self.sources.iter().any(|s| s.picture().is_some());
         let phase = if live {
             Phase::Live
@@ -1412,8 +1913,10 @@ impl App {
         if phase != self.m.phase {
             self.m.phase = phase;
             self.dirty = true;
+            self.news = true;
             if live {
                 self.overlay.wake(-1e9);
+                self.live_at = Some(ms());
             }
         }
         self.m.pin = self.pin.clone().filter(|_| live);
@@ -1433,6 +1936,12 @@ impl App {
             let old = self.m.feeds[i].as_ref().filter(|o| o.id == s.id);
             let base = old.cloned().unwrap_or(Feed {
                 id: s.id,
+                dev: safe(&s.device.id),
+                pic: None,
+                level: [0.0; 2],
+                secs: 0,
+                pace: 0.0,
+                hist: VecDeque::new(),
                 name: s.device.name.clone(),
                 codec,
                 size: (0, 0),
@@ -1455,9 +1964,11 @@ impl App {
                 rect: None,
                 thumb: None,
             });
-            Some(Feed { codec, size: info.map_or((0, 0), |i| (i.width, i.height)), view: d.views[n], camera: d.camera[n], volume: d.volume, muted: self.muted(i), delay_ms: d.delay_ms, thumb: base.thumb.clone().filter(|_| self.m.panel == Some(i)), paused: !s.active.load(Relaxed), away: self.lost.get(&s.key).map(|t| (ms() - t) as f32 / 1000.0).filter(|t| *t >= AWAY), quiet: !s.over() && s.sound_open.load(Relaxed) && now_ns().saturating_sub(s.sound_at.load(Relaxed)) > 10_000_000_000, ..base })
+            Some(Feed { codec, size: info.map_or((0, 0), |i| (i.width, i.height)), view: d.views[n], camera: d.camera[n], volume: d.volume, muted: self.muted(i), delay_ms: d.delay_ms, secs: ((now_ns() - s.since) / 1_000_000_000) as u32, paused: !s.active.load(Relaxed), away: self.lost.get(&s.key).map(|t| (ms() - t) as f32 / 1000.0).filter(|t| *t >= AWAY), quiet: !s.over() && s.sound_open.load(Relaxed) && now_ns().saturating_sub(s.sound_at.load(Relaxed)) > 10_000_000_000, ..base })
         });
         self.m.feeds = feeds;
+        self.m.view = (self.px.0 as f32, self.px.1 as f32);
+        self.m.panel = (self.m.deck_open && self.set.tab == Tab::Video && live && self.deck.who < self.sources.len()).then_some(self.deck.who);
         self.m.undo = self.m.panel.and_then(|i| self.last_change(i)).is_some();
         let sz = |f: &Option<Feed>| f.as_ref().filter(|f| f.size.0 > 0).map(|f| f.view.size(f.size.0 as f32, f.size.1 as f32));
         let (a, b) = (sz(&self.m.feeds[0]), sz(&self.m.feeds[1]));
@@ -1471,13 +1982,17 @@ impl App {
         self.m.maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
         // 映像の縦横が変わったら、窓の形を合わせる
         let shape = match (a, b, self.m.arrange) {
-            (Some(a), Some(b), receiver_core::settings::ArrangeKey::Side) => Some((a.0 / a.1 + b.0 / b.1, 1.0)),
+            (Some(a), Some(b), ArrangeKey::Side) => Some((a.0 / a.1 + b.0 / b.1, 1.0)),
+            (Some(a), Some(b), ArrangeKey::Stack) => Some((1.0, a.1 / a.0 + b.1 / b.0)),
             (Some(a), ..) => Some(a),
             (None, b, _) => b,
         };
         let shape = match self.set.shape {
             Shape::Fit => shape,
             Shape::Wide => shape.map(|_| (16.0, 9.0)),
+            Shape::Tall => shape.map(|_| (9.0, 16.0)),
+            Shape::Classic => shape.map(|_| (4.0, 3.0)),
+            Shape::Square => shape.map(|_| (1.0, 1.0)),
             Shape::Free => None,
         };
         if let Some(f) = self.frozen.as_mut() {
@@ -1489,8 +2004,9 @@ impl App {
         }
         let shape = if self.frozen.is_some() { self.shape } else { shape };
         ASPECT.set(shape.map_or(0.0, |s| s.0 / s.1));
-        // 切り抜きを直している間は、窓の形を変えない。押している所がずれないように、閉じてから合わせる
-        let hold = self.m.panel.is_some() && self.shape.is_some();
+        // 枠やつまみを動かしている間は、窓の形を変えない。押している所がずれないように、離してから合わせる
+        let held = self.ui.input.down && self.m.deck || self.side.as_ref().is_some_and(|p| p.ui.input.down);
+        let hold = (held || self.deck.dragging()) && self.shape.is_some();
         if !hold && shape.is_some() && self.shape.map(|s| s.0 / s.1) != shape.map(|s| s.0 / s.1) {
             let s = shape.unwrap();
             log(format!("shape {:.3}", s.0 / s.1));
@@ -1501,23 +2017,22 @@ impl App {
         }
         let back = if live {
             match self.set.back {
-                Back::Black => Backdrop::Black,
+                Back::Color if self.set.back_color == 0 => Backdrop::Black,
+                Back::Color => Backdrop::Color([16, 8, 0].map(|k| (self.set.back_color >> k & 255) as f32 / 255.0)),
                 Back::Blur => Backdrop::Blur,
-                Back::Green => Backdrop::Color([0.0, 0.694, 0.251]),
+                Back::Image => self.photo.1.clone().map_or(Backdrop::Black, Backdrop::Image),
             }
         } else {
             let c = self.paper().paper;
             Backdrop::Color([c.0, c.1, c.2])
         };
-        let list = self.views();
-        let soft = self.m.feeds.each_ref().map(|f| f.as_ref().is_some_and(|f| f.away.is_some()));
-        let live = self.overlay.dragging();
-        let changed = {
-            let s = self.stage.scene.lock().unwrap();
-            let ids = |l: &[Option<(Arc<Source>, Views)>; 2]| l.each_ref().map(|x| x.as_ref().map(|x| (x.0.id, x.1)));
-            s.soft != soft || s.back != back || s.live != live || ids(&s.sources) != ids(&list) || s.wipe != self.m.wipe || s.arrange != self.m.arrange.into()
-        };
         self.back = back;
+        let changed = {
+            let now = self.stage.scene.lock().unwrap().clone();
+            let mut next = now.clone();
+            self.fill(&mut next);
+            !now.same(&next)
+        };
         if self.resized {
             // 大きさが変わったときは、部品の絵と一緒に 1 回で出す
             self.dirty = true;
@@ -1528,28 +2043,36 @@ impl App {
         }
     }
 
+    /// 場面を、いまの設定と状態で埋める。
+    fn fill(&self, s: &mut Scene) {
+        s.size = self.px;
+        s.back = self.back.clone();
+        s.arrange = self.m.arrange.into();
+        s.wipe = self.m.wipe;
+        s.sources = self.views();
+        s.soft = self.m.feeds.each_ref().map(|f| f.as_ref().is_some_and(|f| f.away.is_some()));
+        s.live = self.overlay.dragging() || self.deck.dragging();
+        s.smooth = self.set.smooth;
+        s.animate = !self.ui.still;
+        s.finish = std::array::from_fn(|i| crate::gfx::Finish { tone: self.device(i).tone, style: self.set.styles[i], fast: self.set.scaling == Scaling::Fast });
+    }
+
     /// 映像の配置と、部品の絵(渡したとき)を表示側へ送る。
     fn show(&mut self, ui: Option<Option<Arc<crate::gfx::Target>>>) {
-        let (list, live) = (self.views(), self.overlay.dragging());
-        let soft = self.m.feeds.each_ref().map(|f| f.as_ref().is_some_and(|f| f.away.is_some()));
-        let (size, arrange, wipe, back) = (self.px, self.m.arrange, self.m.wipe, self.back);
+        let mut next = self.stage.scene.lock().unwrap().clone();
+        self.fill(&mut next);
         let f = |s: &mut Scene| {
-            s.size = size;
-            s.back = back;
-            s.arrange = arrange.into();
-            s.wipe = wipe;
-            s.sources = list;
-            s.soft = soft;
-            s.live = live;
-            if let Some(u) = ui {
-                s.ui = u;
-            }
+            let (stamp, old) = (s.stamp, s.ui.take());
+            *s = next;
+            s.stamp = stamp;
+            s.ui = ui.unwrap_or(old);
         };
         if std::mem::take(&mut self.resized) {
             self.stage.settle(f);
         } else {
             self.stage.update(f);
         }
+        self.film();
     }
 
     fn take_size(&mut self, px: (u32, u32)) {
@@ -1576,7 +2099,17 @@ impl App {
             let (w, h) = window_size(self.area, s.0, s.1, (aw * 0.96, ah * 0.96), 160.0 * self.dpi);
             let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
             let (mut x, mut y) = (cx - w / 2.0, cy - h / 2.0);
-            if self.o.test.is_none() {
+            let test = self.o.test.is_some();
+            if self.m.mini && !test {
+                // 小窓は、画面の右下に寄せたままにする
+                let first = self.small.as_ref().is_some_and(|h| h.rect == r);
+                let gap = 16.0 * self.dpi;
+                (x, y) = if first { (wa.right as f32 - w - gap, wa.bottom as f32 - h - gap) } else { (r.right as f32 - w, r.bottom as f32 - h) };
+            } else if let dock::Seat::Beside(left) = self.seat {
+                // 横に添えた操作パネルが、指の下から逃げないようにする
+                (x, y) = (if left { r.left as f32 } else { r.right as f32 - w }, r.top as f32);
+            }
+            if !test {
                 x = x.clamp(wa.left as f32, (wa.right as f32 - w).max(wa.left as f32));
                 y = y.clamp(wa.top as f32, (wa.bottom as f32 - h).max(wa.top as f32));
             }
@@ -1613,7 +2146,7 @@ impl App {
         self.draws.0 += 1;
         self.dirty = false;
         unsafe {
-            if IsIconic(self.hwnd).as_bool() {
+            if IsIconic(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() && self.draws.0 > 1 {
                 self.draw_at = None;
                 return;
             }
@@ -1635,7 +2168,8 @@ impl App {
         }
         let paper = self.paper();
         let clear = Color(0.0, 0.0, 0.0, 0.0);
-        let (ov, m) = (&mut self.overlay, &self.m);
+        let mut set = self.set.clone();
+        let (ov, m, deck) = (&mut self.overlay, &self.m, &mut self.deck);
         ov.begin(&self.ui, m, now);
         let mut next: Option<f64> = None;
         for (page, ui) in [(true, &mut self.page), (false, &mut self.ui)] {
@@ -1650,7 +2184,7 @@ impl App {
                 log(format!("overlay resize: {:08x}", e.code().0));
             }
             ui.begin(now);
-            let r = ui.paint(clear, 0, |ui| if page { ov.page(ui, m, &paper) } else { ov.over(ui, m) });
+            let r = ui.paint(clear, 0, |ui| if page { ov.page(ui, m, &paper) } else { ov.over(ui, m, deck, &mut set) });
             match r {
                 Ok(n) => next = [next, n].into_iter().flatten().reduce(f64::min),
                 Err(e) => {
@@ -1670,6 +2204,17 @@ impl App {
         self.ui.end_input();
         self.page.end_input();
         self.draw_at = next;
+        if let Some(t) = self.ui.copied.take().filter(|_| self.o.test.is_none()) {
+            crate::side::copy(self.hwnd, &t);
+        }
+        if self.ui.typing() != TYPING.get() {
+            TYPING.set(self.ui.typing());
+            crate::side::ime(self.hwnd, self.ui.typing());
+        }
+        if let Some(at) = self.ui.ime {
+            crate::side::compose_at(self.hwnd, at, scale);
+        }
+        self.apply(set);
 
         let on = self.overlay.page_visible;
         if on || self.page_on || self.resized {
@@ -1680,7 +2225,7 @@ impl App {
         // 本体が止まるまでは出さない。出すときは、位置を合わせてから
         if let Some(h) = self.over {
             let rest = MOVED.get() + REST - ms();
-            let on = self.overlay.visible && rest <= 0.0 && !MODAL.get() && self.glide.is_none() && !unsafe { IsIconic(self.hwnd) }.as_bool();
+            let on = self.overlay.visible && rest <= 0.0 && !MODAL.get() && self.glide.is_none() && !unsafe { IsIconic(self.hwnd) }.as_bool() && !self.hidden();
             let now_on = unsafe { IsWindowVisible(h) }.as_bool();
             if on && !now_on {
                 unsafe {
@@ -1702,7 +2247,7 @@ impl App {
     }
 
     fn run(&mut self, c: Cmd) {
-        self.dirty = true;
+        self.stir();
         match c {
             Cmd::Do(a) => self.act(a),
             Cmd::Volume(i, v) => {
@@ -1710,7 +2255,6 @@ impl App {
                     d.volume = v;
                     d.muted = Some(v <= 0.0);
                 });
-                self.voices();
             }
             Cmd::Mute(i) => {
                 let m = self.muted(i);
@@ -1720,16 +2264,51 @@ impl App {
                         d.volume = 0.5;
                     }
                 });
+            }
+            Cmd::Solo(i) => {
+                self.m.solo = i;
                 self.voices();
-                self.save();
+            }
+            Cmd::Pro(p) => self.pro(p),
+            Cmd::OpenFolder => {
+                let d = self.folder();
+                let _ = std::fs::create_dir_all(&d);
+                self.run(Cmd::Open(d));
+            }
+            Cmd::PickFolder | Cmd::PickImage => {
+                let image = c == Cmd::PickImage;
+                if self.o.test.is_some() {
+                    log(format!("asked to pick: image={image}"));
+                    return;
+                }
+                let owner = self.prefs.as_ref().map_or(self.hwnd, |p| p.pane.hwnd);
+                let desk = self.desk.clone();
+                let now = if image { std::path::Path::new(&self.set.back_image).parent().map(|p| p.to_path_buf()).unwrap_or_default() } else { self.folder() };
+                crate::side::pick(owner, now, image, self.m.w, move |p| desk.send(if image { Note::Image(p) } else { Note::Folder(p) }));
+            }
+            Cmd::Deck(on) => self.deck_open(on, on),
+            Cmd::Tab(t) => {
+                self.change(|s| s.tab = t);
+                self.deck_open(true, true);
+            }
+            Cmd::Look(i) => {
+                self.deck.who = i.min(1);
+                self.change(|s| s.tab = Tab::Video);
+                self.deck_open(true, false);
+            }
+            Cmd::Crop(i) => {
+                self.deck.crop(i.min(1));
+                self.change(|s| s.tab = Tab::Video);
+                self.deck_open(true, true);
             }
             Cmd::Open(p) => {
                 let p = wide(&p.to_string_lossy());
-                if self.o.test.is_none() {
+                if self.o.test.is_some() {
+                    log("asked to open a file or folder");
+                } else {
                     unsafe { ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL) };
                 }
             }
-            Cmd::OpenLog => self.run(Cmd::Open(self.o.dir.clone())),
             Cmd::Minimize => {
                 let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
             }
@@ -1740,7 +2319,7 @@ impl App {
                 }
                 let _ = unsafe { ShowWindow(self.hwnd, if z { SW_RESTORE } else { SW_MAXIMIZE }) };
             }
-            Cmd::Close => self.quit = true,
+            Cmd::Close => self.close(),
             Cmd::Drag => unsafe {
                 self.ui.input.down = false;
                 self.ui.active = 0;
@@ -1762,20 +2341,11 @@ impl App {
                 }
             }
             Cmd::Arrange(a) => {
-                self.set.arrange = a;
+                self.change(|s| s.arrange = a);
                 self.m.arrange = a;
-                self.save();
             }
-            Cmd::Wipe(w) => self.m.wipe = w,
-            Cmd::WipeDone => {
-                self.m.wipe = self.m.wipe.snapped();
-                self.set.wipe = self.m.wipe;
-                self.save();
-            }
-            Cmd::Delay(i, ms) => {
-                self.edit(i, |d| d.delay_ms = ms);
-                self.voices();
-            }
+            Cmd::Wipe(w) => self.change(|s| s.wipe = receiver_core::layout::Wipe { hidden: false, ..w }),
+            Cmd::WipeDone => self.change(|s| s.wipe = s.wipe.snapped()),
             Cmd::View(i, v, first) => self.reframe(i, first, |d, n| {
                 let crop = v.source_crop();
                 let moved = crop.iter().zip(d.views[n].source_crop()).any(|(a, b)| (a - b).abs() > 1e-5);
@@ -1797,10 +2367,10 @@ impl App {
                     d.views[n] = d.views[n].with_source_crop(c).sane();
                 });
                 self.save();
-                if self.m.panel.is_none() {
+                if !self.m.deck_open {
                     let w = self.m.w;
                     let (s, b, c) = if on {
-                        (w.t("カメラの操作部を隠しました", "Camera controls hidden"), w.t("範囲を直す", "Adjust"), Cmd::Panel(Some(i)))
+                        (w.t("カメラの操作部を隠しました", "Camera controls hidden"), w.t("範囲を直す", "Adjust"), Cmd::Crop(i))
                     } else {
                         (w.t("映像全体を表示しました", "Showing the whole screen"), w.t("元に戻す", "Undo"), Cmd::Undo(i))
                     };
@@ -1810,22 +2380,32 @@ impl App {
             Cmd::Undo(i) => {
                 if let Some(n) = self.last_change(i) {
                     let b = self.undo.remove(n);
-                    let d = self.set.devices.entry(b.key).or_default();
-                    d.views[b.side] = b.view;
-                    d.camera[b.side] = b.camera;
-                    d.camera_crop[b.side] = b.crop;
-                    self.save();
+                    self.change(|s| {
+                        let d = s.device_mut(&b.key);
+                        d.views[b.side] = b.view;
+                        d.camera[b.side] = b.camera;
+                        d.camera_crop[b.side] = b.crop;
+                    });
                 }
             }
             Cmd::ShowSub => {
                 self.m.wipe.hidden = false;
+                self.check = true;
                 self.m.toasts.retain(|t| !matches!(t.action, Some((_, Cmd::ShowSub))));
                 if self.m.arrange == ArrangeKey::Single {
                     self.run(Cmd::Arrange(ArrangeKey::Wipe));
                 }
             }
-            Cmd::Panel(p) => self.m.panel = p.filter(|i| *i < self.sources.len()),
         }
+    }
+
+    /// 主画面と副画面を入れ替える。
+    fn flip(&mut self) {
+        self.sources.swap(0, 1);
+        self.m.feeds.swap(0, 1);
+        self.last.swap(0, 1);
+        self.pics.swap(0, 1);
+        self.m.solo = self.m.solo.map(|i| 1 - i);
     }
 
     /// この端末の、いまの向きで行った最後の変更。
@@ -1838,10 +2418,19 @@ impl App {
         log(format!("action {}", a.key()));
         match a {
             Action::Fullscreen if self.m.phase == Phase::Live || self.m.full => self.fullscreen(),
-            Action::Topmost => {
-                self.topmost(!self.m.topmost);
-                self.set.topmost = self.m.topmost;
-                self.save();
+            Action::Topmost => self.change(|s| s.topmost = !s.topmost),
+            Action::Mini => self.mini(),
+            Action::Frameless => self.change(|s| s.frameless = !s.frameless),
+            Action::Settings => self.prefs_open(None),
+            Action::Deck => self.deck_open(!self.set.deck, true),
+            Action::Shot => self.shot(),
+            Action::Record => self.record(),
+            Action::Pause => self.record_pause(),
+            Action::Replay => self.replay_save(),
+            Action::NextProfile => self.next_profile(),
+            Action::Arrange if self.sources.len() == 2 => {
+                let i = ArrangeKey::ALL.iter().position(|a| *a == self.m.arrange).unwrap_or(0);
+                self.run(Cmd::Arrange(ArrangeKey::ALL[(i + 1) % ArrangeKey::ALL.len()]));
             }
             Action::Mute => self.run(Cmd::Mute(0)),
             Action::VolumeUp | Action::VolumeDown if !self.sources.is_empty() => {
@@ -1850,15 +2439,10 @@ impl App {
                 self.overlay.wake(ms());
             }
             Action::Stats => {
-                self.m.stats = !self.m.stats;
-                self.set.stats = self.m.stats;
-                self.stats_at = 0.0;
-                self.save();
+                self.change(|s| s.stats = !s.stats);
             }
             Action::Swap if self.sources.len() == 2 => {
-                self.sources.swap(0, 1);
-                self.m.feeds.swap(0, 1);
-                self.last.swap(0, 1);
+                self.flip();
                 self.edit(0, |d| d.main = true);
                 self.edit(1, |d| d.main = false);
                 self.voices();
@@ -1867,16 +2451,17 @@ impl App {
             Action::HideWipe if self.m.unseen().is_some() => self.run(Cmd::ShowSub),
             Action::HideWipe if self.sources.len() == 2 && self.m.arrange == ArrangeKey::Wipe => {
                 self.m.wipe.hidden = true;
-                if self.m.panel == Some(1) {
-                    self.m.panel = None;
-                }
+                self.check = true;
                 let w = self.m.w;
                 let s = w.t("小さい映像を隠しました。下の操作部からも戻せます", "Small screen hidden. You can bring it back from the bottom bar");
                 self.toast(s.into(), Tone::Info, Some((w.t("元に戻す", "Undo").into(), Cmd::ShowSub)));
             }
             Action::Crop if self.m.phase == Phase::Live => {
-                let p = if self.m.panel.is_some() { None } else { Some(self.under().unwrap_or(0)) };
-                self.run(Cmd::Panel(p));
+                if self.m.panel.is_some() {
+                    self.deck_open(false, false);
+                } else {
+                    self.run(Cmd::Crop(self.under().unwrap_or(0)));
+                }
             }
             Action::Camera if self.m.phase == Phase::Live => {
                 // 手元を映すのは、ふつう小さい方。大きい方は、欄を開いて選ぶ
@@ -1910,6 +2495,12 @@ impl App {
     fn fullscreen(&mut self) {
         unsafe {
             self.glide = None;
+            if self.m.mini && self.before.is_none() {
+                self.mini();
+                if let Some(g) = self.glide.take() {
+                    let _ = SetWindowPos(self.hwnd, None, g.to[0] as i32, g.to[1] as i32, g.to[2] as i32, g.to[3] as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             let style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
             if let Some(p) = self.before.take() {
                 FULL.set(false);
@@ -1931,7 +2522,9 @@ impl App {
                 self.m.full = true;
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
                 let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
-                let mut r = mi.rcMonitor;
+                // 選んだ画面がつながっていなければ、いまの画面に出す
+                let chosen = crate::side::monitors(self.m.w).into_iter().find(|m| !self.set.monitor.is_empty() && m.0 == self.set.monitor);
+                let mut r = chosen.map_or(mi.rcMonitor, |m| m.2);
                 if self.o.test.is_some() {
                     // 試験では、所有者の画面を覆わない
                     r = RECT { left: 20000, top: 20000, right: 20000 + r.right - r.left, bottom: 20000 + r.bottom - r.top };
@@ -1948,8 +2541,8 @@ impl App {
         let write = now >= self.log_at;
         if write {
             self.log_at = now + if self.sources.is_empty() { 60_000.0 } else { 10_000.0 };
-            self.seat();
-            self.save();
+            self.place();
+            self.write();
             if let Some(m) = self.net.as_ref().and_then(|n| n.mdns.as_ref()).filter(|_| self.sources.is_empty()) {
                 log(format!("waiting: mdns queries heard={} for us={}", m.status.heard.load(Relaxed), m.status.asked.load(Relaxed)));
             }
@@ -1976,9 +2569,19 @@ impl App {
             v.sort_unstable();
             let q = |p: f32| v.get((v.len() as f32 * p) as usize).map_or(0.0, |x| *x as f32 / 1e6);
             (f.p50, f.p95) = (q(0.5), q(0.95));
+            let lost = (f.skipped, f.failed);
             (f.skipped, f.failed) = (st.skipped.load(Relaxed), st.failed.load(Relaxed));
+            f.pace = st.pace.lock().unwrap().recent();
+            if fresh && old.id == s.id {
+                let dt = (t - old.at) as f32 / 1e9;
+                f.hist.push_back(Sample { got: f.fps, shown: f.shown, lost: (f.skipped + f.failed).saturating_sub(lost.0 + lost.1) as f32 / dt, p95: f.p95, mbps: f.mbps });
+                if f.hist.len() > 60 {
+                    f.hist.pop_front();
+                }
+            }
             f.audio_ms = s.voice.latency.load(Relaxed);
             if write {
+                log(format!("span {}", crate::util::spans()));
                 let rtt = s.clock.lock().unwrap().as_ref().map_or(0.0, |c| c.rtt_ns() as f64 / 1e6);
                 log(format!(
                     "stats #{} {} {}x{} received {:.1} shown {:.1} fps, dropped {} failed {}, p50 {:.1} p95 {:.1} max {:.1} ms, {:.1} Mbps, audio {} ms peak {:.3} underruns {} lost {}, rtt {rtt:.1} ms; {}; sound {}",
@@ -1987,6 +2590,7 @@ impl App {
             }
         }
         self.dirty |= self.m.stats;
+        self.redeck();
     }
 
     /// 試験の操作。実際の窓への入力と同じ道を通す。
@@ -1995,10 +2599,53 @@ impl App {
         let name = p.next().unwrap_or("");
         let n: Vec<i32> = p.clone().filter_map(|v| v.parse().ok()).collect();
         let l = |n: &[i32]| LPARAM((n[0] as u16 as isize) | (n[1] as u16 as isize) << 16);
+        // `deck` か `prefs` を前に付けると、その窓に送る
+        let mut to = self.hwnd;
+        let pane = match name {
+            "deck" => self.side.as_ref().map(|p| p.hwnd),
+            "prefs" => self.prefs.as_ref().map(|p| p.pane.hwnd),
+            _ => None,
+        };
+        let name = if matches!(name, "deck" | "prefs") && p.clone().next().is_some() {
+            let Some(h) = pane else { return log(format!("no window for: {c}")) };
+            to = h;
+            p.next().unwrap()
+        } else {
+            name
+        };
         let send = |m: u32, l: LPARAM| unsafe {
-            let _ = PostMessageW(Some(self.hwnd), m, WPARAM(0), l);
+            let _ = PostMessageW(Some(to), m, WPARAM(0), l);
         };
         match name {
+            // 設定を 1 つ書き換える。`,` は `;` で書く
+            "put" => {
+                if let Some((k, v)) = c.split_once(' ').and_then(|c| c.1.split_once('=')) {
+                    let mut s = self.set.to_store();
+                    s.set(k, v.replace(';', ","));
+                    self.apply(Settings::from_store(&s));
+                }
+            }
+            "text" => {
+                let t = c.split_once("text ").map_or("", |t| t.1);
+                for u in t.encode_utf16() {
+                    let _ = unsafe { PostMessageW(Some(to), WM_CHAR, WPARAM(u as usize), LPARAM(1)) };
+                }
+            }
+            "page" => self.prefs_page(n[0] as usize),
+            "profile" => self.pro(match p.next() {
+                Some("new") => Pro::New,
+                Some("back") => Pro::Back,
+                Some("reset") => Pro::Reset,
+                Some("over") => Pro::Over(n[0] as u32),
+                Some("delete") => Pro::Delete(n[0] as u32),
+                Some("undelete") => Pro::Undelete,
+                Some("copy") => Pro::Copy(n[0] as u32),
+                _ => Pro::Use(n[0] as u32),
+            }),
+            "drop" => self.run(Cmd::Disconnect(n[0] as usize)),
+            "close" => self.close(),
+            "tray" => self.appear(true),
+            "write" => self.write(),
             "move" => send(WM_MOUSEMOVE, l(&n)),
             "click" => {
                 send(WM_MOUSEMOVE, l(&n));
@@ -2063,28 +2710,16 @@ impl App {
                 let c = n.first().map_or_else(|| p.next().and_then(|s| s.bytes().next()).unwrap_or(0) as u32, |v| *v as u32);
                 let scan = unsafe { MapVirtualKeyW(c, MAPVK_VK_TO_VSC) };
                 let code = if name == "ime" { VK_PROCESSKEY.0 as usize } else { c as usize };
-                let _ = unsafe { PostMessageW(Some(self.hwnd), WM_KEYDOWN, WPARAM(code), LPARAM((scan << 16 | 1) as isize)) };
+                let _ = unsafe { PostMessageW(Some(to), WM_KEYDOWN, WPARAM(code), LPARAM((scan << 16 | 1) as isize)) };
             }
             "right" => send(WM_RBUTTONUP, l(&n)),
             "wheel" => {
-                let _ = unsafe { PostMessageW(Some(self.hwnd), WM_MOUSEWHEEL, WPARAM(((n[0] * 120) as u16 as usize) << 16), LPARAM(0)) };
+                let _ = unsafe { PostMessageW(Some(to), WM_MOUSEWHEEL, WPARAM(((n[0] * 120) as u16 as usize) << 16), LPARAM(0)) };
             }
-            "back" => self.set.back = p.next().and_then(|s| s.parse().ok()).unwrap_or_default(),
-            "shape" => self.set.shape = p.next().and_then(|s| s.parse().ok()).unwrap_or_default(),
             "still" => {
                 let scene = self.stage.scene.lock().unwrap().clone();
                 let r = crate::shot::take(&self.desk.gpu, &scene).and_then(|i| crate::shot::save(&i, &self.o.dir.join("still.png")));
                 log(format!("still: {}", r.is_ok()));
-            }
-            "mix" => {
-                let scene = self.stage.scene.lock().unwrap().clone();
-                let size = crate::record::output_size(&scene, false);
-                let r = crate::record::Mixed::start(self.desk.gpu.clone(), self.o.dir.join("mix.mp4"), scene, size, 60);
-                let s = n[0] as u64;
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(s));
-                    log(format!("mix {size:?}: {}", r.finish()));
-                });
             }
             "snap" => self.snap(p.next().unwrap_or("snap")),
             "pin" => {
@@ -2098,10 +2733,11 @@ impl App {
                 let c = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
                 let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
                 log(format!(
-                    "window {}x{} client {:?} arrange={:?} hidden={} panel={:?} ime={} views={:?} full={} topmost={} overlay={} draws={:?} next={:?} hit={} muted={} volume={:.2} phase={:?}",
+                    "window {}x{} client {:?} seat={:?} arrange={:?} hidden={} panel={:?} ime={} views={:?} full={} topmost={} overlay={} draws={:?} next={:?} hit={} muted={} volume={:.2} phase={:?}",
                     r.right - r.left,
                     r.bottom - r.top,
                     self.px,
+                    self.seat,
                     self.m.arrange,
                     self.m.wipe.hidden,
                     self.m.panel,
@@ -2137,9 +2773,34 @@ impl App {
             let comp = crate::gfx::Compositor::new(&gpu)?;
             let layers = scene.layers(&frames, scene.views(&frames), [None, None], (w as f32, h as f32), |r| r.map(|r| r.map(|r| (r, 1.0))));
             // 本体の窓に出している絵。重ねた窓の部品は入らない
-            comp.draw(&gpu, &t.rtv, w as f32, h as f32, scene.back, &layers, scene.ui.as_deref());
+            comp.draw(&gpu, &t.rtv, w as f32, h as f32, &scene.back, &layers, scene.ui.as_deref());
             let (w, h, mut px) = self.ui.p.read(&t)?;
+            if self.over_on {
+                // 重ねた窓の絵を、もう 1 度描いて上に重ねる
+                let k = self.ui.p.scale;
+                let p = std::mem::replace(&mut self.ui.p, Painter::new(&gpu, Kind::Image, (w, h), k)?);
+                self.draw();
+                let q = std::mem::replace(&mut self.ui.p, p);
+                let (_, _, top) = q.read(q.image().unwrap())?;
+                for (a, b) in px.chunks_exact_mut(4).zip(top.chunks_exact(4)) {
+                    for i in 0..3 {
+                        a[i] = (b[i] as u32 + a[i] as u32 * (255 - b[3] as u32) / 255).min(255) as u8;
+                    }
+                }
+            }
             px.chunks_exact_mut(4).for_each(|q| q[3] = 255);
+            for (n, side) in [("deck", true), ("prefs", false)] {
+                let Some((sz, k)) = (if side { self.side.as_ref() } else { self.prefs.as_ref().map(|p| &p.pane) }).map(|p| (p.px, p.ui.p.scale)) else { continue };
+                let new = Painter::new(&gpu, Kind::Image, sz, k)?;
+                let put = |a: &mut App, p: Painter| std::mem::replace(&mut (if side { a.side.as_mut() } else { a.prefs.as_mut().map(|p| &mut p.pane) }).unwrap().ui.p, p);
+                let old = put(self, new);
+                let t = ms();
+                if side { self.draw_deck(t) } else { self.draw_prefs(t) }
+                let q = put(self, old);
+                let (w, h, mut px) = q.read(q.image().unwrap())?;
+                px.chunks_exact_mut(4).for_each(|q| q[3] = 255);
+                crate::shot::save(&crate::shot::Image { w, h, px }, &self.o.dir.join(format!("{name}-{n}.png")))?;
+            }
             crate::shot::save(&crate::shot::Image { w, h, px }, &self.o.dir.join(format!("{name}.png")))
         })();
         log(format!("snap {name}: {}", r.is_ok()));
@@ -2147,9 +2808,19 @@ impl App {
     }
 }
 
-/// 動作を確かめた操作。画面とショートカットの両方で、ここにあるものだけを使えるようにする。
-pub const READY: &[Action] = &[Action::Fullscreen, Action::Topmost, Action::Mute, Action::VolumeUp, Action::VolumeDown, Action::Stats, Action::Swap, Action::HideWipe, Action::Rotate, Action::Crop, Action::Camera];
-
-fn safe(id: &str) -> String {
-    id.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect()
+/// 端末に求める大きさと、最大のコマ数。
+fn ask(s: &Settings) -> (u32, u32, u32) {
+    match s.quality {
+        Quality::Fast => (1920, 1080, 60),
+        Quality::Fine => (3840, 2160, 60),
+        Quality::Custom => (s.width, s.height, s.fps),
+    }
+}
+/// 番号なしで通す端末。毎回番号を求める設定では、誰も通さない。
+fn known(s: &Settings) -> Vec<[u8; 32]> {
+    if s.pin == Pin::Always {
+        vec![]
+    } else {
+        s.trusted.iter().map(|t| t.0).collect()
+    }
 }

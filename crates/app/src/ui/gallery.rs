@@ -1,5 +1,6 @@
 //! 画面の確認用。窓を出さず、いろいろな状態を PNG に書き出す。
 
+use super::deck::{Deck, WIDTH};
 use super::kit::*;
 use super::model::*;
 use super::overlay::Overlay;
@@ -8,6 +9,7 @@ use super::prefs::*;
 use crate::gfx::Gpu;
 use crate::shot;
 use receiver_core::layout::{compose, Rect, View, Wipe};
+use receiver_core::profile::{Look as Scene, Role};
 use receiver_core::settings::*;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +17,12 @@ use std::sync::Arc;
 pub fn feed(name: &str, size: (u32, u32), codec: &'static str) -> Feed {
     Feed {
         id: 1,
+        dev: name.into(),
+        pic: None,
+        level: [0.32, 0.21],
+        secs: 754,
+        pace: 16.7,
+        hist: (0..60).map(|i| Sample { got: 60.0 - ((i * 7) % 5) as f32 * 0.4, shown: 60.0 - ((i * 7) % 5) as f32 * 0.4, lost: 0.0, p95: 2.4, mbps: 18.4 }).collect(),
         name: name.into(),
         codec,
         size,
@@ -66,6 +74,22 @@ pub fn model(ja: bool) -> Model {
         hint: None,
         frameless: false,
         panel: None,
+        deck: false,
+        deck_open: false,
+        bar: BAR.to_vec(),
+        hide_after: 2.2,
+        stats_items: (1 << STATS) - 1,
+        stats_corner: Corner::TopLeft,
+        stats_scale: 1.0,
+        profiles: vec![],
+        profile: 0,
+        view: (1120.0, 630.0),
+        solo: None,
+        replay: None,
+        changed: false,
+        outputs: vec![(String::new(), w.t("Windows の既定", "Windows default").into())],
+        saved: vec![],
+        folder: "D:\\Videos".into(),
         undo: false,
         keys,
     }
@@ -106,6 +130,7 @@ pub fn overlay(gpu: &Arc<Gpu>, dir: &Path, s: Shot) {
     let p = Painter::new(gpu, Kind::Image, px, s.scale * zoom).unwrap();
     let mut ui = Ui::new(p, s.theme);
     let mut o = Overlay::new();
+    let (mut deck, mut set) = (Deck::new(), Settings::from_store(&Store::parse("")));
     let mut m = s.model;
     m.dark = s.theme.dark;
     let (w, h) = (px.0 as f32, px.1 as f32);
@@ -131,7 +156,7 @@ pub fn overlay(gpu: &Arc<Gpu>, dir: &Path, s: Shot) {
             if o.page_wanted(&m) {
                 o.page(ui, &m, &s.theme);
             }
-            o.over(ui, &m)
+            o.over(ui, &m, &mut deck, &mut set)
         });
         if let Err(e) = r {
             crate::util::log(format!("draw: {:08x}", e.code().0));
@@ -167,11 +192,16 @@ pub fn prefs(gpu: &Arc<Gpu>, dir: &Path, name: &str, page: Page, ja: bool, t: Pa
     let c = Choices {
         adapters: auto(w.t("自動", "Automatic")),
         outputs: auto(w.t("Windows の既定", "Windows default")),
-        gpus: auto(w.t("自動", "Automatic")),
+        gpus: auto(w.t("自動(画面を出している GPU)", "Automatic (display GPU)")),
+        monitors: auto(w.t("窓のある画面", "The one with the window")),
         hevc: true,
         folder: "D:\\Videos\\Mizukagami".into(),
+        port: 7000,
+        autostart: false,
+        busy: false,
+        seen: !s.hide_settings,
     };
-    let mut p = Prefs::new(&s);
+    let mut p = Prefs::new();
     p.page = page;
     let mut now = 1000.0;
     for i in 0..steps.len().max(1) * 40 {
@@ -188,6 +218,51 @@ pub fn prefs(gpu: &Arc<Gpu>, dir: &Path, name: &str, page: Page, ja: bool, t: Pa
     write(&ui.p, &dir.join(format!("{name}.png")));
 }
 
+/// 映像の代わりの絵。
+fn photo(gpu: &Arc<Gpu>, w: u32, h: u32, hue: Color) -> Arc<crate::gfx::Target> {
+    let mut p = Painter::new(gpu, Kind::Image, (w, h), 1.0).unwrap();
+    let _ = p.open(hue);
+    fake(&p, Rect::new(0.0, 0.0, w as f32, h as f32), hue);
+    let _ = p.close(0);
+    p.image().unwrap().clone()
+}
+
+/// 操作パネルを、1 つの窓として描く。
+#[allow(clippy::too_many_arguments)]
+fn deck(gpu: &Arc<Gpu>, dir: &Path, name: &str, tab: Tab, ja: bool, t: Palette, size: (f32, f32), scale: f32, edit: impl Fn(&mut Model, &mut Settings), steps: &[&dyn Fn(&mut Input)]) {
+    let px = ((size.0 * scale) as u32, (size.1 * scale) as u32);
+    let mut ui = Ui::new(Painter::new(gpu, Kind::Image, px, scale).unwrap(), t);
+    let mut s = Settings::from_store(&Store::parse(""));
+    let mut m = model(ja);
+    m.phase = Phase::Live;
+    m.deck_open = true;
+    m.feeds = [Some(feed("iPad", (2732, 2048), "H.265")), Some(Feed { id: 2, muted: true, level: [0.0; 2], ..feed("iPhone", (1180, 2556), "H.264") })];
+    for (f, c) in m.feeds.iter_mut().flatten().zip([rgb(0x5E86C4), rgb(0xD08A5C)]) {
+        let (w, h) = (f.size.0 / 8, f.size.1 / 8);
+        f.pic = Some(photo(gpu, w, h, c));
+        f.thumb = f.pic.clone();
+        s.device_mut(&f.dev).name = f.name.clone();
+    }
+    s.tab = tab;
+    edit(&mut m, &mut s);
+    m.profiles = s.profiles.iter().map(|p| (p.id, p.name.clone())).collect();
+    let mut d = Deck::new();
+    let mut now = 1000.0;
+    for i in 0..steps.len().max(1) * 40 {
+        if i % 40 == 5 {
+            if let Some(f) = steps.get(i / 40) {
+                f(&mut ui.input);
+            }
+        }
+        ui.begin(now);
+        let mut c = vec![];
+        let _ = ui.paint(t.paper, 0, |ui| d.draw(ui, &m, &mut s, Rect::new(0.0, 0.0, size.0, size.1), &mut c));
+        ui.end_input();
+        now += 16.0;
+    }
+    write(&ui.p, &dir.join(format!("{name}.png")));
+}
+
 fn at(x: f32, y: f32) -> impl Fn(&mut Input) {
     move |i| {
         i.at = (x, y);
@@ -195,8 +270,13 @@ fn at(x: f32, y: f32) -> impl Fn(&mut Input) {
     }
 }
 
-pub fn run(gpu: &Arc<Gpu>, dir: &Path) {
+pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     let _ = std::fs::create_dir_all(dir);
+    match only {
+        "deck" => return decks(gpu, dir),
+        "prefs" => return pages(gpu, dir),
+        _ => {}
+    }
     let std = (1120.0, 630.0);
     let go = |name: &str, size, scale, theme, model, steps| overlay(gpu, dir, Shot { name: name.into(), size, scale, theme, model, steps });
     let none = || Vec::<(f64, Box<dyn Fn(&mut Input)>)>::new();
@@ -236,7 +316,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path) {
     go("live-bar", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), hover(500.0, 200.0));
     go("live-quiet", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0].as_mut().unwrap().quiet = true; }), hover(500.0, 200.0));
     go("live-bar-hover", (1120.0, 518.0), 1.5, LIGHT, with(true, &one), hover(590.0, 480.0));
-    go("live-rec-stats", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.stats = true; m.rec = Some(Recording { secs: 754, waiting: false }); m.toasts = vec![Toast { id: 1, text: "静止画を保存しました".into(), tone: Tone::Good, action: Some(("フォルダーを開く".into(), Cmd::Close)), until: 1e9 }]; }), hover(500.0, 200.0));
+    go("live-rec-stats", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.stats = true; m.rec = Some(Recording { secs: 754, waiting: false, paused: false, bytes: 312 << 20, raw: false }); m.toasts = vec![Toast { id: 1, text: "静止画を保存しました".into(), tone: Tone::Good, action: Some(("フォルダーを開く".into(), Cmd::Close)), until: 1e9 }]; }), hover(500.0, 200.0));
     go("live-portrait", (390.0, 844.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0] = Some(feed("iPhone", (1180, 2556), "H.265")); }), hover(200.0, 300.0));
     go("live-mini", (320.0, 180.0), 1.0, LIGHT, with(true, &one), hover(150.0, 60.0));
     go("two-wipe", (1120.0, 630.0), 1.0, LIGHT, with(true, &two), hover(1020.0, 520.0));
@@ -259,19 +339,70 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path) {
     };
     go("menu-small", (460.0, 345.0), 1.0, LIGHT, with(true, &|m| { two(m); m.wipe.hidden = true; }), menu(372.0, 304.0));
     go("menu-mini", (320.0, 180.0), 1.0, LIGHT, with(true, &two), menu(240.0, 140.0));
-    go("panel-sub", (1120.0, 740.0), 1.0, LIGHT, with(true, &|m| { two(m); cam(m); m.panel = Some(1); }), hover(156.0, 260.0));
-    go("panel-main", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.panel = Some(0); m.feeds[0].as_mut().unwrap().view.crop = [0.1, 0.05, 0.12, 0.0]; m.wipe.x = 0.0; }), hover(700.0, 300.0));
-    go("panel-en-one", (1120.0, 518.0), 1.25, LIGHT, with(false, &|m| { one(m); m.panel = Some(0); }), hover(930.0, 300.0));
-    go("panel-narrow", (390.0, 844.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0] = Some(feed("iPhone", (996, 2160), "H.265")); m.feeds[0].as_mut().unwrap().view.crop = [0.0, 0.13, 0.0, 0.335]; m.panel = Some(0); }), hover(200.0, 300.0));
-    go("panel-keys", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0].as_mut().unwrap().view.crop = [0.1, 0.1, 0.1, 0.1]; m.panel = Some(0); }), vec![(50.0, Box::new(at(300.0, 300.0))), (50.0, Box::new(|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }]))]);
-    let big = (880.0, 640.0);
+    let own = |m: &mut Model| { m.deck = true; m.deck_open = true; m.full = true; };
+    go("deck-in", (1280.0, 720.0), 1.0, LIGHT, with(true, &|m| { two(m); cam(m); own(m); m.panel = Some(0); }), hover(300.0, 300.0));
+    go("deck-in-narrow", (390.0, 844.0), 1.0, LIGHT, with(true, &|m| { one(m); own(m); }), none());
+    go("live-frameless", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.frameless = true; m.topmost = true; }), hover(500.0, 200.0));
+    go("live-bar-en", (820.0, 380.0), 1.25, LIGHT, with(false, &|m| { two(m); m.stats = true; m.stats_corner = Corner::BottomRight; }), hover(400.0, 100.0));
+    go("live-bar-all", (1280.0, 620.0), 1.0, LIGHT, with(true, &|m| { two(m); m.bar = Item::ALL.to_vec(); }), hover(400.0, 100.0));
+}
+
+fn looks(m: &mut Model, s: &mut Settings) {
+    let role = |id: &str, f: &dyn Fn(&mut Device)| {
+        let mut d = Device { name: id.into(), ..Default::default() };
+        f(&mut d);
+        Some(Role { id: id.into(), device: d })
+    };
+    let w = m.w;
+    let base = Scene { size: Some([1280, 720]), roles: [role("iPad", &|_| {}), role("iPhone", &|d| d.main = false)], ..Default::default() };
+    let a = s.add_profile(w.t("音ゲー+手元", "Rhythm game + hands"), Scene { wipe: Wipe { x: 0.0, y: 1.0, size: 0.4, hidden: false }, ..base.clone() }).unwrap();
+    s.add_profile(w.t("左右に並べる", "Side by side"), Scene { arrange: ArrangeKey::Side, back_color: 0x1c2322, ..base.clone() });
+    s.add_profile(w.t("配信用の縦画面", "Vertical stream"), Scene { arrange: ArrangeKey::Stack, size: Some([720, 1280]), back: Back::Blur, ..base });
+    s.profiles[0].key = Key { code: 0x31, mods: 1 };
+    s.profile = a;
+    m.profile = a;
+}
+
+fn decks(gpu: &Arc<Gpu>, dir: &Path) {
+    let tabs = [(Tab::Video, 1240.0), (Tab::Layout, 1080.0), (Tab::Profiles, 660.0), (Tab::Sound, 660.0), (Tab::Capture, 860.0), (Tab::Status, 1080.0), (Tab::Bar, 860.0)];
+    let full = |m: &mut Model, s: &mut Settings| {
+        looks(m, s);
+        s.replay = 30;
+        m.replay = Some((30, 38 << 20));
+        m.saved = vec!["Mizukagami 2026-01-05 21-14-03.mp4".into(), "Mizukagami 2026-01-05 21-15-40.png".into()];
+        s.stats = true;
+    };
+    for (t, h) in tabs {
+        let n = format!("deck-{}", t.key());
+        deck(gpu, dir, &format!("{n}-light"), t, true, LIGHT, (WIDTH, h), 1.0, full, &[]);
+        deck(gpu, dir, &format!("{n}-dark-en"), t, false, DARK, (WIDTH, h), 1.0, full, &[]);
+        deck(gpu, dir, &format!("{n}-125"), t, true, DARK, (WIDTH, 720.0), 1.25, full, &[]);
+        deck(gpu, dir, &format!("{n}-150-narrow"), t, false, LIGHT, (300.0, 640.0), 1.5, full, &[]);
+        deck(gpu, dir, &format!("{n}-none"), t, true, LIGHT, (WIDTH, 560.0), 1.0, |m, _| { m.feeds = [None, None]; m.phase = Phase::Waiting; }, &[]);
+    }
+    deck(gpu, dir, "deck-wide", Tab::Video, true, LIGHT, (700.0, 800.0), 1.0, full, &[]);
+    deck(gpu, dir, "deck-video-one", Tab::Video, true, LIGHT, (WIDTH, 760.0), 1.0, |m, s| { full(m, s); m.feeds[1] = None; m.arrange = ArrangeKey::Single; }, &[]);
+    deck(gpu, dir, "deck-video-edited", Tab::Video, true, LIGHT, (WIDTH, 1240.0), 1.0, |m, s| { full(m, s); m.undo = true; let f = m.feeds[0].as_mut().unwrap(); f.view.crop = [0.1, 0.05, 0.12, 0.0]; s.device_mut("iPad").tone = [0.2, -0.3, 0.5, 0.1, 0.6]; s.styles[0].edge = 0.4; }, &[]);
+    deck(gpu, dir, "deck-profiles-changed", Tab::Profiles, true, DARK, (WIDTH, 660.0), 1.0, |m, s| { full(m, s); m.changed = true; }, &[&at(200.0, 260.0)]);
+    deck(gpu, dir, "deck-profiles-empty", Tab::Profiles, true, LIGHT, (WIDTH, 560.0), 1.0, |_, _| {}, &[]);
+    deck(gpu, dir, "deck-capture-rec", Tab::Capture, true, LIGHT, (WIDTH, 860.0), 1.0, |m, s| { full(m, s); m.rec = Some(Recording { secs: 754, waiting: false, paused: false, bytes: 312 << 20, raw: false }); }, &[]);
+    deck(gpu, dir, "deck-capture-paused-en", Tab::Capture, false, DARK, (WIDTH, 860.0), 1.0, |m, s| { full(m, s); m.rec = Some(Recording { secs: 3754, waiting: false, paused: true, bytes: 3120 << 20, raw: false }); }, &[]);
+    deck(gpu, dir, "deck-status-low", Tab::Status, true, LIGHT, (WIDTH, 860.0), 1.0, |m, _| { m.feeds[1] = None; let f = m.feeds[0].as_mut().unwrap(); f.fps = 30.0; f.shown = 30.0; f.pace = 33.3; f.hist.iter_mut().enumerate().for_each(|(i, h)| { if i > 25 { (h.got, h.shown) = (30.0, 30.0); } if i == 12 { h.lost = 4.0; h.shown = 54.0; } }); }, &[]);
+    deck(gpu, dir, "deck-popup", Tab::Video, true, LIGHT, (WIDTH, 700.0), 1.0, full, &[&|i| { at(292.0, 26.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &at(250.0, 90.0)]);
+    deck(gpu, dir, "deck-find", Tab::Video, true, LIGHT, (WIDTH, 700.0), 1.0, full, &[&|i| { at(250.0, 68.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &|i| i.text = "音".into()]);
+    deck(gpu, dir, "deck-keys", Tab::Sound, true, LIGHT, (WIDTH, 660.0), 1.0, full, &[&|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }; 13], &|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }]]);
+}
+
+fn pages(gpu: &Arc<Gpu>, dir: &Path) {
+    let big = (920.0, 680.0);
     for p in PAGES {
-        prefs(gpu, dir, &format!("set-{p:?}-light").to_lowercase(), p, true, LIGHT, big, 1.0, |_| {}, &[]);
-        prefs(gpu, dir, &format!("set-{p:?}-dark-en").to_lowercase(), p, false, DARK, big, 1.25, |s| { s.quality = Quality::Custom; s.record = Record::Raw; s.trusted.push(([1; 32], "iPhone".into())); }, &[]);
+        prefs(gpu, dir, &format!("set-{p:?}-light").to_lowercase(), p, true, LIGHT, (920.0, 900.0), 1.0, |_| {}, &[]);
+        prefs(gpu, dir, &format!("set-{p:?}-dark-en").to_lowercase(), p, false, DARK, big, 1.25, |s| { s.quality = Quality::Custom; s.record = Record::Raw; s.back = Back::Image; s.port = 7100; s.trusted.push(([1; 32], "iPhone".into())); }, &[]);
+        prefs(gpu, dir, &format!("set-{p:?}-narrow").to_lowercase(), p, true, LIGHT, (560.0, 700.0), 1.5, |s| { s.quality = Quality::Custom; s.hide_settings = false; s.trusted.push(([1; 32], "iPhone".into())); }, &[]);
     }
     prefs(gpu, dir, "set-popup", Page::General, true, LIGHT, big, 1.0, |_| {}, &[&|i| { at(700.0, 110.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &at(700.0, 185.0)]);
-    prefs(gpu, dir, "set-focus", Page::Receive, true, LIGHT, big, 1.0, |_| {}, &[&|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }; 9], &|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }]]);
-    prefs(gpu, dir, "set-narrow", Page::Picture, true, DARK, (600.0, 520.0), 1.0, |_| {}, &[]);
+    prefs(gpu, dir, "set-focus", Page::Connect, true, LIGHT, big, 1.0, |_| {}, &[&|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }; 14], &|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }]]);
+    prefs(gpu, dir, "set-find", Page::Picture, true, DARK, big, 1.0, |_| {}, &[&|i| { at(100.0, 28.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &|i| i.text = "録画".into()]);
 }
 
 /// アプリのアイコン。水際に立つ端末と、その反射。BGRA のまま書き出し、`scripts/icon.py` で 1 つにまとめる。

@@ -140,6 +140,7 @@ fn main() {
     if let Some(v) = &mut video {
         let turn = num("--rotate", 0.0);
         let stall = num("--stall", 0.0);
+        let rest = get("--rest").and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?))));
         let mut marks = get("--marks").map(|_| String::new());
         let corrupt = num("--corrupt", 0.0) as u64;
         let mut which = 0;
@@ -156,6 +157,10 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             late += (now_ns() > t + 4_000_000) as u64;
+            // 画面が動かない間は、端末は何も送らない
+            if rest.is_some_and(|(on, off)| (i as f64 / fps) % (on + off) > on) {
+                continue;
+            }
             // 通信のつまりを模す
             if stall > 0.0 && i % 300 == 299 {
                 std::thread::sleep(Duration::from_secs_f64(stall / 1000.0));

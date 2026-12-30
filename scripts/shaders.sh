@@ -8,3 +8,5 @@ FXC="${FXC:-$(ls -d "/mnt/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64/fx
 "$FXC" /nologo /O3 /T ps_5_0 /E psFlat /Fo flat.cso video.hlsl
 "$FXC" /nologo /O3 /T ps_5_0 /E psBlur /Fo blur.cso video.hlsl
 "$FXC" /nologo /O3 /T ps_5_0 /E psSoft /Fo soft.cso video.hlsl
+"$FXC" /nologo /O3 /T ps_5_0 /E psImage /Fo image.cso video.hlsl
+"$FXC" /nologo /O3 /T ps_5_0 /E psShade /Fo shade.cso video.hlsl

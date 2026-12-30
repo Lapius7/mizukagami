@@ -2,7 +2,9 @@
 
 use crate::gfx::Target;
 use receiver_core::layout::{Rect, View, Wipe};
-use receiver_core::settings::{Action, ArrangeKey};
+use receiver_core::settings::{Action, ArrangeKey, Corner, Item, Tab};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 日本語と英語。対になる文をその場に並べ、片方だけの書き漏らしを防ぐ。
@@ -51,9 +53,32 @@ pub enum Hint {
     Slow,
 }
 
+/// 1 秒ごとの計測。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sample {
+    /// 届いた数と、画面に出した数。
+    pub got: f32,
+    pub shown: f32,
+    pub lost: f32,
+    /// 受信から表示まで(ミリ秒)。
+    pub p95: f32,
+    pub mbps: f32,
+}
+
 #[derive(Clone)]
 pub struct Feed {
     pub id: u32,
+    /// 設定に覚えるときの端末の番号。
+    pub dev: String,
+    /// いまの見せ方で描いた、小さな絵。
+    pub pic: Option<Arc<Target>>,
+    /// 実際に鳴っている左右の大きさ。
+    pub level: [f32; 2],
+    /// つながってからの秒数。
+    pub secs: u32,
+    /// 端末が付けた時刻の間隔(ミリ秒)。
+    pub pace: f32,
+    pub hist: VecDeque<Sample>,
     pub name: String,
     pub codec: &'static str,
     pub size: (u32, u32),
@@ -104,6 +129,10 @@ pub struct Recording {
     pub secs: u32,
     /// 次のキーフレームを待っている。
     pub waiting: bool,
+    pub paused: bool,
+    pub bytes: u64,
+    /// 受け取ったまま残す方法。一時停止はできない。
+    pub raw: bool,
 }
 
 pub struct Model {
@@ -135,8 +164,32 @@ pub struct Model {
     /// つながる途中で、いま何を待っているか。
     pub hint: Option<Hint>,
     pub frameless: bool,
-    /// 「映像の調整」を開いている送信元(主 0、副 1)。
+    /// 操作パネルで直している送信元(主 0、副 1)。
     pub panel: Option<usize>,
+    /// 操作パネルを、この窓の中に重ねて出している。横に置ける場所があるときは、別の窓に描く。
+    pub deck: bool,
+    /// 操作パネルを、どこかに出している。
+    pub deck_open: bool,
+    pub bar: Vec<Item>,
+    pub hide_after: f32,
+    pub stats_items: u32,
+    pub stats_corner: Corner,
+    pub stats_scale: f32,
+    pub profiles: Vec<(u32, String)>,
+    pub profile: u32,
+    /// 窓の大きさ(画素)。
+    pub view: (f32, f32),
+    /// 片方だけ聞いている。
+    pub solo: Option<usize>,
+    /// 直前の映像を残している長さ(秒)とバイト数。
+    pub replay: Option<(u32, u64)>,
+    /// 名前を付けた状態から変わっている。
+    pub changed: bool,
+    /// 音の出力先(保存する値、名前)。
+    pub outputs: Vec<(String, String)>,
+    /// 最近保存したもの。
+    pub saved: Vec<PathBuf>,
+    pub folder: PathBuf,
     /// 切り抜きや向きの変更を、1 つ前に戻せる。
     pub undo: bool,
     pub keys: Vec<(Action, String)>,
@@ -155,16 +208,42 @@ impl Model {
     }
 }
 
+/// プロファイルの操作。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pro {
+    Use(u32),
+    /// いまの状態を、新しい名前で残す。
+    New,
+    Over(u32),
+    Rename(u32, String),
+    Copy(u32),
+    Delete(u32),
+    /// 消したものを戻す。
+    Undelete,
+    Move(u32, i32),
+    /// 切り替える前に戻す。
+    Back,
+    /// 初めの見せ方に戻す。
+    Reset,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Do(Action),
+    Pro(Pro),
+    /// 片方だけ聞く。`None` でやめる。
+    Solo(Option<usize>),
+    OpenFolder,
+    PickFolder,
+    PickImage,
+    /// 操作パネルを開け閉めする。
+    Deck(bool),
     Arrange(ArrangeKey),
     Wipe(Wipe),
     /// ワイプから手を離した。吸着させて覚える。
     WipeDone,
     Volume(usize, f32),
     Mute(usize),
-    Delay(usize, u32),
     /// 見せ方を変える。`true` は、ひと続きの操作の始まり。
     View(usize, View, bool),
     /// ひと続きの操作が終わった。覚える。
@@ -173,7 +252,12 @@ pub enum Cmd {
     Undo(usize),
     /// 隠している 2 台目を見えるようにする。
     ShowSub,
-    Panel(Option<usize>),
+    /// 操作パネルで、この端末を見る。
+    Look(usize),
+    /// 操作パネルの、この端末の切り抜きを開く。
+    Crop(usize),
+    /// 操作パネルの面を開く。
+    Tab(Tab),
     Disconnect(usize),
     Open(std::path::PathBuf),
     Minimize,
@@ -182,8 +266,5 @@ pub enum Cmd {
     /// 窓をつかんで動かし始める。
     Drag,
     CancelPin,
-    OpenLog,
 }
 
-/// 試用版。動作を確かめ終えていない操作は、入口ごと出さない。
-pub const TRIAL: bool = true;

@@ -1,3 +1,4 @@
+pub mod deck;
 pub mod gallery;
 pub mod kit;
 pub mod model;

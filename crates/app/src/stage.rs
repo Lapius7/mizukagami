@@ -1,7 +1,7 @@
 //! 映像を出す窓の描画スレッド。新しいフレームか配置の変更があったときだけ描く。
 
 use crate::decode::Frame;
-use crate::gfx::{Backdrop, Compositor, Gpu, Layer, Target};
+use crate::gfx::{Backdrop, Compositor, Finish, Gpu, Layer, Target};
 use crate::source::Source;
 use crate::util::{log, Event};
 use receiver_core::clock::now_ns;
@@ -23,6 +23,8 @@ pub struct Scene {
     pub arrange: Arrange,
     pub wipe: Wipe,
     pub back: Backdrop,
+    /// 主画面、副画面の色と縁取り。
+    pub finish: [Finish; 2],
     /// 主画面、副画面の順。
     pub sources: [Option<(Arc<Source>, Views)>; 2],
     /// 画面の書き換えに合わせて順に出す(遅れるが追い越しが減る)。
@@ -41,6 +43,13 @@ pub struct Scene {
 pub type Frames = [Option<Arc<Frame>>; 2];
 
 impl Scene {
+    /// 部品の絵と通し番号のほかが同じか。
+    pub fn same(&self, o: &Scene) -> bool {
+        let who = |s: &Scene| s.sources.each_ref().map(|s| s.as_ref().map(|s| (s.0.id, s.1)));
+        who(self) == who(o)
+            && (self.size, self.arrange, self.wipe, &self.back, self.finish) == (o.size, o.arrange, o.wipe, &o.back, o.finish)
+            && (self.smooth, self.animate, self.live, self.soft) == (o.smooth, o.animate, o.live, o.soft)
+    }
     pub fn frames(&self) -> Frames {
         self.sources.each_ref().map(|s| s.as_ref().and_then(|s| s.0.picture()))
     }
@@ -68,10 +77,20 @@ impl Scene {
         for i in 0..2 {
             if let (Some(f), Some((rect, alpha))) = (&frames[i], rects[i]) {
                 let small = i == 1 && self.arrange == Arrange::Wipe && frames[0].is_some();
-                v.push(Layer { frame: f, view: views[i], rect, radius: if small { wipe_radius(&rect) } else { 0.0 }, alpha, edge: None, soft: soft[i] });
+                let finish = self.finish[i];
+                v.push(Layer { frame: f, view: views[i], rect, radius: radius(&rect, &finish, small), alpha: alpha * finish.style.alpha, finish, soft: soft[i] });
             }
         }
         v
+    }
+}
+
+/// 角の丸み。決めていなければ、小さく重ねたときだけ少し丸める。
+pub fn radius(r: &Rect, f: &Finish, small: bool) -> f32 {
+    match f.style.round {
+        Some(v) => r.w.min(r.h) * 0.5 * v,
+        None if small => wipe_radius(r),
+        None => 0.0,
     }
 }
 
@@ -211,6 +230,7 @@ impl Stage {
             let scene = self.scene.lock().unwrap().clone();
             // 待った後で取るので、いちばん新しいフレームになる
             let frames = scene.frames();
+            if let Some((s, _)) = &scene.sources[0] { let d = s.done_at.swap(0, Relaxed); if d > 0 { crate::util::span(7, d); } }
             let (w, h) = (scene.size.0 as f32, scene.size.1 as f32);
             let on = scene.animate && !scene.live;
             let views = zoom.step(&scene, &frames, on);
@@ -234,7 +254,7 @@ impl Stage {
             }
             ghost.retain(|g| now - g.start < MOVE);
             for g in &ghost {
-                let l = Layer { frame: &g.frame, view: g.view, rect: g.rect, radius: g.radius, alpha: 1.0 - (now - g.start) as f32 / MOVE as f32, edge: None, soft: g.soft.as_ref().map(|t| (&**t, 1.0)) };
+                let l = Layer { frame: &g.frame, view: g.view, rect: g.rect, radius: g.radius, alpha: g.finish.style.alpha * (1.0 - (now - g.start) as f32 / MOVE as f32), finish: g.finish, soft: g.soft.as_ref().map(|t| (&**t, 1.0)) };
                 if g.main {
                     layers.insert(0, l);
                 } else {
@@ -244,20 +264,23 @@ impl Stage {
             for i in 0..2 {
                 before[i] = who[i].zip(frames[i].clone()).zip(anim.now[i]).map(|((who, frame), rect)| {
                     let small = i == 1 && scene.arrange == Arrange::Wipe && frames[0].is_some();
-                    Ghost { who, frame, view: views[i], rect, radius: if small { wipe_radius(&rect) } else { 0.0 }, main: i == 0, soft: haze[i].pic.clone().filter(|_| haze[i].on), start: 0 }
+                    Ghost { who, frame, view: views[i], rect, radius: radius(&rect, &scene.finish[i], small), finish: scene.finish[i], main: i == 0, soft: haze[i].pic.clone().filter(|_| haze[i].on), start: 0 }
                 });
             }
             let rtv = chain.target(gpu, scene.size)?;
             // 広げた直後の、まだ描いていない端にも同じ色を出す
-            if edge != Some(scene.back) {
-                edge = Some(scene.back);
+            if edge.as_ref() != Some(&scene.back) {
+                edge = Some(scene.back.clone());
                 let c = if let Backdrop::Color(c) = scene.back { c } else { [0.0; 3] };
                 let _ = unsafe { chain.chain.SetBackgroundColor(&DXGI_RGBA { r: c[0], g: c[1], b: c[2], a: 1.0 }) };
             }
-            comp.draw(gpu, &rtv, w, h, scene.back, &layers, scene.ui.as_deref());
+            let t = now_ns();
+            comp.draw(gpu, &rtv, w, h, &scene.back, &layers, scene.ui.as_deref());
+            let t = crate::util::span(1, t);
             drop(rtv);
             moving = anim.running || zoom.running || !ghost.is_empty() || haze.iter().any(|h| h.running);
             let r = unsafe { chain.chain.Present(smooth as u32, DXGI_PRESENT(0)) };
+            crate::util::span(2, t);
             if r.is_err() {
                 return Err(r.into());
             }
@@ -289,6 +312,7 @@ struct Ghost {
     view: View,
     rect: Rect,
     radius: f32,
+    finish: Finish,
     main: bool,
     soft: Option<Arc<Target>>,
     start: u64,

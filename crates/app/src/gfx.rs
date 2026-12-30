@@ -2,7 +2,8 @@
 
 use crate::decode::Frame;
 use receiver_core::layout::{Rect, View};
-use std::sync::Mutex;
+use receiver_core::settings::Style;
+use std::sync::{Arc, Mutex};
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::*;
@@ -51,6 +52,9 @@ pub struct Gpu {
     pub ctx: ID3D11DeviceContext,
     pub manager: IMFDXGIDeviceManager,
     pub name: String,
+    /// 画面の部品を描く装置。文字の準備などで長く掛かることがあり、映像と同じ装置で描くと復号まで止まる。
+    pub side: ID3D11Device,
+    side_ctx: ID3D11DeviceContext,
     /// 描画の状態を触る区間の排他。復号器は映像用の別の口を使うので待たせない。
     pub draw: Mutex<()>,
 }
@@ -90,13 +94,46 @@ impl Gpu {
             let manager = manager.unwrap();
             manager.ResetDevice(&dev, token)?;
             let name = pick.map(|p| p.1.name.clone()).unwrap_or_default();
-            Ok(Gpu { dev, ctx, manager, name, draw: Mutex::new(()) })
+            let (mut side, mut side_ctx) = (None, None);
+            D3D11CreateDevice(adapter.as_ref(), kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&levels), D3D11_SDK_VERSION, Some(&mut side), None, Some(&mut side_ctx))?;
+            let (side, side_ctx) = (side.unwrap(), side_ctx.unwrap());
+            Ok(Gpu { dev, ctx, side, side_ctx, manager, name, draw: Mutex::new(()) })
         }
     }
     pub fn lost(&self) -> bool {
         unsafe { self.dev.GetDeviceRemovedReason().is_err() }
     }
     pub fn target(&self, w: u32, h: u32, format: DXGI_FORMAT) -> Result<Target> {
+        self.make(w, h, format, false)
+    }
+    /// 映像の装置と部品の装置の、両方から使える絵。
+    pub fn shared(&self, w: u32, h: u32) -> Result<Target> {
+        self.make(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, true)
+    }
+    /// 部品の装置に頼んだ描画が終わるまで待つ。終わる前に映像の装置で使うと、描きかけが見える。
+    pub fn finish_side(&self) {
+        unsafe {
+            let mut q = None;
+            let d = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            if self.side.CreateQuery(&d, Some(&mut q)).is_err() {
+                return;
+            }
+            let q = q.unwrap();
+            self.side_ctx.End(&q);
+            self.side_ctx.Flush();
+            let t = receiver_core::clock::now_ns();
+            let mut done = windows::core::BOOL(0);
+            while !done.as_bool() && receiver_core::clock::now_ns() - t < 100_000_000 {
+                if self.side_ctx.GetData(&q, Some(&mut done as *mut _ as *mut _), 4, 0).is_err() {
+                    return;
+                }
+                if !done.as_bool() {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            }
+        }
+    }
+    fn make(&self, w: u32, h: u32, format: DXGI_FORMAT, shared: bool) -> Result<Target> {
         unsafe {
             let d = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -107,6 +144,7 @@ impl Gpu {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                MiscFlags: if shared { D3D11_RESOURCE_MISC_SHARED.0 as u32 } else { 0 },
                 ..Default::default()
             };
             let (mut tex, mut rtv, mut srv) = (None, None, None);
@@ -114,7 +152,15 @@ impl Gpu {
             let tex = tex.unwrap();
             self.dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
             self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-            Ok(Target { tex, rtv: rtv.unwrap(), srv: srv.unwrap(), w, h })
+            let side = if shared {
+                let h = tex.cast::<IDXGIResource>()?.GetSharedHandle()?;
+                let mut t: Option<ID3D11Texture2D> = None;
+                self.side.OpenSharedResource(h, &mut t)?;
+                t
+            } else {
+                None
+            };
+            Ok(Target { tex, side, rtv: rtv.unwrap(), srv: srv.unwrap(), w, h })
         }
     }
     /// 描いた結果を読み出す(BGRA、行の詰め物なし)。
@@ -145,6 +191,8 @@ impl Gpu {
 
 pub struct Target {
     pub tex: ID3D11Texture2D,
+    /// 部品の装置から見た、同じ絵。
+    pub side: Option<ID3D11Texture2D>,
     pub rtv: ID3D11RenderTargetView,
     pub srv: ID3D11ShaderResourceView,
     pub w: u32,
@@ -173,6 +221,23 @@ struct Constants {
     size: [f32; 4],
     edge: [f32; 4],
     mode: [f32; 4],
+    tone: [f32; 4],
+    more: [f32; 4],
+}
+
+/// 映像 1 つの色と縁取り。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finish {
+    pub tone: [f32; 5],
+    pub style: Style,
+    /// 補間を省いて軽くする。
+    pub fast: bool,
+}
+
+impl Default for Finish {
+    fn default() -> Finish {
+        Finish { tone: [0.0; 5], style: Style::default(), fast: false }
+    }
 }
 
 /// 重ねる 1 枚。
@@ -182,17 +247,34 @@ pub struct Layer<'a> {
     pub rect: Rect,
     pub radius: f32,
     pub alpha: f32,
-    pub edge: Option<([f32; 3], f32)>,
+    pub finish: Finish,
     /// 重ねるぼかした絵と、その濃さ。
     pub soft: Option<(&'a Target, f32)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub enum Backdrop {
     #[default]
     Black,
     Color([f32; 3]),
     Blur,
+    Image(Arc<Target>),
+}
+
+/// 同じ絵かどうかだけを見る。
+impl PartialEq for Target {
+    fn eq(&self, o: &Target) -> bool {
+        self.tex == o.tex
+    }
+}
+
+fn clip_rect(r: &Rect, w: f32, h: f32) -> [f32; 4] {
+    [r.x / w * 2.0 - 1.0, 1.0 - r.y / h * 2.0, r.right() / w * 2.0 - 1.0, 1.0 - r.bottom() / h * 2.0]
+}
+
+/// 枠の太さ(画素)。映像の大きさに合わせる。
+pub fn edge_width(r: Rect, v: f32) -> f32 {
+    (r.w.min(r.h) * 0.04 * v).max(1.0)
 }
 
 pub struct Compositor {
@@ -201,6 +283,8 @@ pub struct Compositor {
     blur: ID3D11PixelShader,
     flat: ID3D11PixelShader,
     soft: ID3D11PixelShader,
+    image: ID3D11PixelShader,
+    shade: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     blend: ID3D11BlendState,
@@ -237,6 +321,9 @@ impl Compositor {
         unsafe {
             let d = &gpu.dev;
             let (mut vs, mut ps, mut blur, mut flat, mut soft, mut sampler, mut constants, mut blend) = (None, None, None, None, None, None, None, None);
+            let (mut image, mut shade) = (None, None);
+            d.CreatePixelShader(include_bytes!("../shaders/image.cso"), None, Some(&mut image))?;
+            d.CreatePixelShader(include_bytes!("../shaders/shade.cso"), None, Some(&mut shade))?;
             d.CreateVertexShader(include_bytes!("../shaders/vs.cso"), None, Some(&mut vs))?;
             d.CreatePixelShader(include_bytes!("../shaders/ps.cso"), None, Some(&mut ps))?;
             d.CreatePixelShader(include_bytes!("../shaders/blur.cso"), None, Some(&mut blur))?;
@@ -276,6 +363,8 @@ impl Compositor {
                 blur: blur.unwrap(),
                 flat: flat.unwrap(),
                 soft: soft.unwrap(),
+                image: image.unwrap(),
+                shade: shade.unwrap(),
                 sampler: sampler.unwrap(),
                 constants: constants.unwrap(),
                 blend: blend.unwrap(),
@@ -309,7 +398,7 @@ impl Compositor {
         let r = l.rect;
         let [row_r, row_g, row_b] = color(f.info.matrix, f.info.full_range, f.depth);
         Constants {
-            rect: [r.x / w * 2.0 - 1.0, 1.0 - r.y / h * 2.0, r.right() / w * 2.0 - 1.0, 1.0 - r.bottom() / h * 2.0],
+            rect: clip_rect(&r, w, h),
             map_u: [m[0], m[1], m[2], 0.0],
             map_v: [m[3], m[4], m[5], 0.0],
             row_r,
@@ -317,13 +406,19 @@ impl Compositor {
             row_b,
             shape: [r.w, r.h, l.radius, l.alpha],
             size: [f.tex_w as f32, f.tex_h as f32, f.info.width as f32, f.info.height as f32],
-            edge: l.edge.map_or([0.0; 4], |(c, t)| [c[0], c[1], c[2], t]),
-            mode: [(f.info.primaries == 12) as u8 as f32, 0.0, 0.0, 0.0],
+            edge: {
+                let s = &l.finish.style;
+                let c = |k: u32| (s.color >> k & 255) as f32 / 255.0;
+                [c(16), c(8), c(0), if s.edge > 0.0 { edge_width(r, s.edge) } else { 0.0 }]
+            },
+            mode: [(f.info.primaries == 12) as u8 as f32, 0.0, l.finish.fast as u8 as f32, 0.0],
+            tone: { let t = &l.finish.tone; [t[0], t[1], t[2], t[3]] },
+            more: [l.finish.tone[4], 0.0, 0.0, 0.0],
         }
     }
 
     /// 背景を塗り、`layers` を下から順に重ねる。最後に、画面の部品の絵 `over` を載せる。
-    pub fn draw(&self, gpu: &Gpu, rtv: &ID3D11RenderTargetView, w: f32, h: f32, back: Backdrop, layers: &[Layer], over: Option<&Target>) {
+    pub fn draw(&self, gpu: &Gpu, rtv: &ID3D11RenderTargetView, w: f32, h: f32, back: &Backdrop, layers: &[Layer], over: Option<&Target>) {
         let _g = gpu.draw.lock().unwrap();
         let c = &gpu.ctx;
         unsafe {
@@ -334,7 +429,7 @@ impl Compositor {
             let covers = layers.iter().any(|l| {
                 l.alpha >= 1.0 && l.radius == 0.0 && l.rect.x <= 0.0 && l.rect.y <= 0.0 && l.rect.right() >= w && l.rect.bottom() >= h
             });
-            let blur = layers.first().filter(|_| back == Backdrop::Blur && !covers);
+            let blur = layers.first().filter(|_| *back == Backdrop::Blur && !covers);
             if let Some(l) = blur {
                 self.backdrop(c, l);
             }
@@ -346,7 +441,27 @@ impl Compositor {
                 self.draw_one(c, &k, &[Some(self.small[1].srv.clone())]);
                 c.PSSetShader(&self.ps, None);
             }
+            if let Backdrop::Image(t) = back {
+                if !covers {
+                    // 縦横比を保ったまま、余白がなくなるまで広げる
+                    let s = (w / t.w as f32).max(h / t.h as f32);
+                    let (u, v) = (w / (t.w as f32 * s), h / (t.h as f32 * s));
+                    c.PSSetShader(&self.image, None);
+                    let k = Constants { map_u: [u, 0.0, (1.0 - u) / 2.0, 0.0], map_v: [0.0, v, (1.0 - v) / 2.0, 0.0], ..full() };
+                    self.draw_one(c, &k, &[Some(t.srv.clone())]);
+                    c.PSSetShader(&self.ps, None);
+                }
+            }
             for l in layers.iter().filter(|l| l.rect.w > 0.0 && l.rect.h > 0.0 && l.alpha > 0.0) {
+                let s = l.finish.style.shadow;
+                if s > 0.0 {
+                    let g = (l.rect.w.min(l.rect.h) * 0.12).clamp(6.0, 60.0);
+                    let q = Rect::new(l.rect.x - g, l.rect.y - g + g * 0.25, l.rect.w + g * 2.0, l.rect.h + g * 2.0);
+                    c.PSSetShader(&self.shade, None);
+                    let k = Constants { rect: clip_rect(&q, w, h), shape: [l.rect.w, l.rect.h, l.radius, l.alpha * s * 0.75], size: [g; 4], ..Default::default() };
+                    self.draw_one(c, &k, &[]);
+                    c.PSSetShader(&self.ps, None);
+                }
                 let k = Self::constants(l, w, h);
                 self.draw_one(c, &k, &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
                 if let Some((t, a)) = l.soft.filter(|s| s.1 > 0.0) {
@@ -376,7 +491,7 @@ impl Compositor {
         let c = &gpu.ctx;
         unsafe {
             self.begin(c, &a.rtv, w, h);
-            let l = Layer { frame, view, rect: Rect::new(0.0, 0.0, w, h), radius: 0.0, alpha: 1.0, edge: None, soft: None };
+            let l = Layer { frame, view, rect: Rect::new(0.0, 0.0, w, h), radius: 0.0, alpha: 1.0, finish: Finish::default(), soft: None };
             self.draw_one(c, &Self::constants(&l, w, h), &[Some(frame.y.clone()), Some(frame.c.clone())]);
             for (from, to, dx, dy) in [(&a, &b, 1.0 / w, 0.0), (&b, &a, 0.0, 1.0 / h)] {
                 c.PSSetShaderResources(0, Some(&[None, None]));
@@ -396,7 +511,7 @@ impl Compositor {
         let (sw, sh) = l.view.size(l.frame.info.width as f32, l.frame.info.height as f32);
         let s = (w / sw).max(h / sh);
         let r = Rect::new((w - sw * s) / 2.0, (h - sh * s) / 2.0, sw * s, sh * s);
-        let l = Layer { frame: l.frame, view: l.view, rect: r, radius: 0.0, alpha: 1.0, edge: None, soft: None };
+        let l = Layer { frame: l.frame, view: l.view, rect: r, radius: 0.0, alpha: 1.0, finish: Finish::default(), soft: None };
         self.begin(c, &self.small[0].rtv, w, h);
         self.draw_one(c, &Self::constants(&l, w, h), &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
         c.PSSetShaderResources(0, Some(&[None, None]));

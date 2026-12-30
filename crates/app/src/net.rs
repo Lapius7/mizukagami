@@ -89,7 +89,7 @@ pub enum Fail {
 }
 
 impl Net {
-    pub fn start(id: &str, profile: &Arc<RwLock<Profile>>, key: &Identity, host: Arc<dyn Host>) -> Result<Net, Fail> {
+    pub fn start(id: &str, port: u16, profile: &Arc<RwLock<Profile>>, key: &Identity, host: Arc<dyn Host>) -> Result<Net, Fail> {
         let all = adapters();
         for a in &all {
             log(format!("adapter wired={} gateway={} virtual={} metric={}", a.wired, a.gateway, a.fake, a.metric));
@@ -97,7 +97,7 @@ impl Net {
         let a = choose(&all, id).ok_or(Fail::NoNetwork)?;
         log(format!("using adapter wired={} gateway={} virtual={}", a.wired, a.gateway, a.fake));
         let h2 = host.clone();
-        let server = Server::start(&[IpAddr::V4(a.ip)], 7000, profile.clone(), key.clone(), host).map_err(|e| {
+        let server = Server::start(&[IpAddr::V4(a.ip)], if port == 0 { 7000 } else { port }, profile.clone(), key.clone(), host).map_err(|e| {
             log(format!("listen failed: {:?}", e.kind()));
             Fail::Port
         })?;

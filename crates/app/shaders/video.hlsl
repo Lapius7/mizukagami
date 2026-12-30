@@ -9,7 +9,9 @@ cbuffer Layer : register(b0) {
     float4 shape;     // 表示の幅・高さ(画素)、角の半径、不透明度
     float4 size;      // テクスチャの幅・高さ(輝度の画素)、見える幅・高さ
     float4 edge;      // 縁の色と太さ
-    float4 mode;      // x: P3 → BT.709 の変換、y: ぼかした背景
+    float4 mode;      // x: P3 → BT.709 の変換、y: ぼかした背景、z: 速い拡大縮小
+    float4 tone;      // 明るさ、コントラスト、彩度、色温度
+    float4 more;      // x: 鮮鋭さ
 };
 // 復号器の出力は配列のテクスチャなので、1 枚だけを見る配列として読む
 Texture2DArray<float> luma : register(t0);
@@ -62,7 +64,10 @@ float4 ps(V i) : SV_Target {
     float y; float2 c;
     // 色差は輝度の左の列に揃っている
     float2 cp = p + float2(0.5, 0);
-    if (s > 1.05) {
+    if (mode.z > 0) {
+        y = Y(p);
+        c = chroma.SampleLevel(linearClamp, float3(clamp(cp, 1, size.zw - 1) / size.xy, 0), 0);
+    } else if (s > 1.05) {
         int n = min((int)ceil(s), 8);
         y = 0; c = 0;
         [loop] for (int a = 0; a < n; a++) [loop] for (int b = 0; b < n; b++) {
@@ -79,17 +84,30 @@ float4 ps(V i) : SV_Target {
         y = s < 0.98 ? cubic(p) : Y(p);
         c = chroma.SampleLevel(linearClamp, float3(clamp(cp, 1, size.zw - 1) / size.xy, 0), 0);
     }
+    if (more.x > 0) {
+        // 周りとの差を強める。表示の 1 画素に合わせて見るので、縮小しても効き方が変わらない
+        float2 u = dx * max(1, 1 / max(sx, 1e-3)), v = dy * max(1, 1 / max(sy, 1e-3));
+        float m = (Y(p + u) + Y(p - u) + Y(p + v) + Y(p - v)) * 0.25;
+        y = y + clamp((y - m) * more.x * 2.0, -0.12, 0.12);
+    }
     float3 rgb = saturate(toRgb(y, c));
     if (mode.x > 0) {
         float3 l = pow(rgb, 2.2);
         l = float3(dot(l, float3(1.2249, -0.2247, 0)), dot(l, float3(-0.0420, 1.0419, 0)), dot(l, float3(-0.0196, -0.0786, 1.0979)));
         rgb = pow(saturate(l), 1 / 2.2);
     }
+    if (any(tone != 0)) {
+        rgb = pow(rgb, exp2(-tone.x * 1.2));
+        rgb = saturate((rgb - 0.5) * (tone.y > 0 ? 1 + tone.y * 1.2 : 1 + tone.y * 0.8) + 0.5);
+        rgb *= float3(1 + tone.w * 0.18, 1 + tone.w * 0.02, 1 - tone.w * 0.18);
+        float g = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = saturate(lerp(g.xxx, rgb, tone.z > 0 ? 1 + tone.z * 1.2 : 1 + tone.z));
+    }
     float a = shape.w;
     if (shape.z > 0 || edge.w > 0) {
         float d = cover(i.uv, shape.z);
         a *= saturate(0.5 - d);
-        if (edge.w > 0) rgb = lerp(rgb, edge.rgb, saturate(d + edge.w + 0.5) * 0.9);
+        if (edge.w > 0) rgb = lerp(rgb, edge.rgb, saturate(d + edge.w + 0.5));
     }
     return float4(rgb * a, a);
 }
@@ -97,6 +115,22 @@ float4 ps(V i) : SV_Target {
 // 画面の部品を描いた絵を、映像の上に 1 画素ずつ重ねる。色には不透明度を掛けてある
 Texture2D<float4> flat : register(t0);
 float4 psFlat(V i) : SV_Target { return flat.Load(int3(i.pos.xy, 0)); }
+
+// 余白に敷く画像。切り抜き方は mapU と mapV で決める
+Texture2D<float4> photo : register(t0);
+float4 psImage(V i) : SV_Target {
+    float2 p = float2(dot(mapU.xyz, float3(i.uv, 1)), dot(mapV.xyz, float3(i.uv, 1)));
+    return float4(photo.Sample(linearClamp, p).rgb, 1);
+}
+
+// 映像の影。四角を外へ広げて描き、内側は映像に任せる
+float4 psShade(V i) : SV_Target {
+    float2 inner = shape.xy, all = inner + size.xx * 2;
+    float2 h = inner * 0.5, q = abs(i.uv * all - all * 0.5) - h + shape.z;
+    float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - shape.z;
+    float k = saturate(1 - d / size.x);
+    return float4(0, 0, 0, k * k * shape.w);
+}
 
 // ぼかした背景。小さく描いた絵を、暗くして引き伸ばす
 Texture2D<float4> small : register(t0);

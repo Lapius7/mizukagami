@@ -61,16 +61,28 @@ pub struct Pace {
     last: Option<(u64, u64)>,
     sent: Vec<u32>,
     got: Vec<u32>,
+    /// 直近の、端末側の間隔。
+    late: VecDeque<u32>,
 }
 
 impl Pace {
     fn add(&mut self, sent: u64, got: u64) {
         if let Some((s, g)) = self.last.replace((sent, got)) {
+            self.late.push_back((sent.saturating_sub(s) / 1000).min(10_000_000) as u32);
+            if self.late.len() > 60 {
+                self.late.pop_front();
+            }
             if self.sent.len() < 4096 {
                 self.sent.push((sent.saturating_sub(s) / 1000).min(u32::MAX as u64) as u32);
                 self.got.push((got.saturating_sub(g) / 1000).min(u32::MAX as u64) as u32);
             }
         }
+    }
+    /// 端末が付けた時刻の、いつもの間隔(ミリ秒)。
+    pub fn recent(&self) -> f32 {
+        let mut v: Vec<u32> = self.late.iter().copied().collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).map_or(0.0, |x| *x as f32 / 1000.0)
     }
     /// 前に読んだときからの分を文にする。
     pub fn take(&mut self) -> String {
@@ -130,9 +142,11 @@ pub struct Source {
     gop: Mutex<Gop>,
     pub keep_gop: AtomicBool,
     raw: Mutex<Option<Arc<Raw>>>,
-    mix: Mutex<Option<Arc<Mutex<Mix>>>>,
+    /// 音の行き先(録画と、直前の保存)。
+    mix: Mutex<Vec<Arc<Mutex<Mix>>>>,
     /// つながった時刻。
     pub since: u64,
+    pub done_at: AtomicU64,
     wake: Arc<Event>,
     /// 大きさや接続の状態が変わったことを、画面側へ知らせる。
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -166,6 +180,7 @@ impl Source {
             raw: Mutex::default(),
             mix: Mutex::default(),
             since: now_ns(),
+            done_at: AtomicU64::new(0),
             wake,
             notify,
         });
@@ -283,6 +298,8 @@ impl Source {
                     }
                     self.stats.decoded.fetch_add(out.len() as u64, Relaxed);
                     if let Some(f) = out.drain(..).next_back() {
+                        crate::util::span(6, f.at.recv_ns);
+                        self.done_at.store(now_ns(), Relaxed);
                         let size = (f.info.width, f.info.height);
                         let old = self.latest.lock().unwrap().replace(Arc::new(f));
                         self.wake.set();
@@ -295,9 +312,10 @@ impl Source {
         }
     }
 
-    pub fn set_delay(&self, ms: u32) {
-        self.delay_ms.store(ms, Relaxed);
-        self.voice.delay_ms.store(ms, Relaxed);
+    /// 映像と音に足す遅延。
+    pub fn set_delay(&self, (picture, sound): (u32, u32)) {
+        self.delay_ms.store(picture, Relaxed);
+        self.voice.delay_ms.store(sound, Relaxed);
         self.ready.notify_all();
     }
 
@@ -316,7 +334,7 @@ impl Source {
         *self.raw.lock().unwrap() = Some(r.clone());
         r
     }
-    pub fn record_mix(&self, m: Option<Arc<Mutex<Mix>>>) {
+    pub fn record_mix(&self, m: Vec<Arc<Mutex<Mix>>>) {
         *self.mix.lock().unwrap() = m;
     }
     pub fn stop_raw(&self) {
@@ -397,8 +415,8 @@ impl Sink for Port {
         if let Some(r) = &*self.0.raw.lock().unwrap() {
             r.push(Tape::Audio(pcm.to_vec(), ts.unwrap_or_else(now_ns)));
         }
-        if let Some(m) = &*self.0.mix.lock().unwrap() {
-            m.lock().unwrap().add(self.0.id, pcm, sound_time(v), v.gain());
+        for m in self.0.mix.lock().unwrap().iter() {
+            m.lock().unwrap().add(self.0.id, pcm, sound_time(v), v.gains());
         }
     }
     fn audio_flush(&self) {
@@ -422,7 +440,7 @@ impl Sink for Port {
         log(format!("source closed: {why:?}"));
         self.0.voice.stop();
         *self.0.raw.lock().unwrap() = None;
-        *self.0.mix.lock().unwrap() = None;
+        self.0.mix.lock().unwrap().clear();
         *self.0.closed.lock().unwrap() = Some(why);
         self.0.queue.lock().unwrap().stop = true;
         self.0.ready.notify_all();

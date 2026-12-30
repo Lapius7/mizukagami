@@ -18,6 +18,7 @@ pub mod mp4;
 pub mod net;
 pub mod ntp;
 pub mod pairing;
+pub mod profile;
 pub mod resample;
 pub mod rtsp;
 pub mod server;
