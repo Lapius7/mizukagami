@@ -96,7 +96,11 @@ impl Gpu {
             let name = pick.map(|p| p.1.name.clone()).unwrap_or_default();
             let (mut side, mut side_ctx) = (None, None);
             D3D11CreateDevice(adapter.as_ref(), kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&levels), D3D11_SDK_VERSION, Some(&mut side), None, Some(&mut side_ctx))?;
-            let (side, side_ctx) = (side.unwrap(), side_ctx.unwrap());
+            let (mut side, mut side_ctx) = (side.unwrap(), side_ctx.unwrap());
+            // 装置の間で絵を渡せない環境(Wine)でも、画面の点検だけはできるようにする
+            if std::env::args().any(|a| a == "--one-device") {
+                (side, side_ctx) = (dev.clone(), ctx.clone());
+            }
             Ok(Gpu { dev, ctx, side, side_ctx, manager, name, draw: Mutex::new(()) })
         }
     }
@@ -152,7 +156,9 @@ impl Gpu {
             let tex = tex.unwrap();
             self.dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
             self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-            let side = if shared {
+            let side = if shared && self.side == self.dev {
+                Some(tex.clone())
+            } else if shared {
                 let h = tex.cast::<IDXGIResource>()?.GetSharedHandle()?;
                 let mut t: Option<ID3D11Texture2D> = None;
                 self.side.OpenSharedResource(h, &mut t)?;

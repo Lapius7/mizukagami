@@ -275,7 +275,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     match only {
         "deck" => return decks(gpu, dir),
         "prefs" => return pages(gpu, dir),
-        "walk-deck" | "walk-set" => return walk(gpu, dir, only == "walk-deck"),
+        "walk-deck" | "walk-set" | "walk-live" => return walk(gpu, dir, only),
         _ => {}
     }
     let std = (1120.0, 630.0);
@@ -446,7 +446,8 @@ pub fn icons(gpu: &Arc<Gpu>, dir: &Path) {
 }
 
 /// すべての部品をキーボードだけで巡り、何が変わるかを書き出す。何も起きない部品を見つける。
-fn walk(gpu: &Arc<Gpu>, dir: &Path, panel: bool) {
+fn walk(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
+    let panel = only == "walk-deck";
     type Shot = (String, String);
     let key = |c: u16| vec![Press { code: c, mods: 0 }];
     let tries: [(&str, Vec<(Vec<Press>, &str)>); 9] = [
@@ -473,7 +474,10 @@ fn walk(gpu: &Arc<Gpu>, dir: &Path, panel: bool) {
             r
         };
         frame(ui, vec![], "", &mut now, run, true);
-        frame(ui, vec![], "", &mut now, run, false);
+        ui.ring = true;
+        for _ in 0..3 {
+            frame(ui, vec![], "", &mut now, run, false);
+        }
         let stops = ui.stops();
         let mut dead = 0;
         for (k, r) in &stops {
@@ -509,7 +513,7 @@ fn walk(gpu: &Arc<Gpu>, dir: &Path, panel: bool) {
         out += &format!("{name}: {} stops, {dead} dead\n", stops.len());
     };
     for (t, two) in TABS.iter().flat_map(|t| [(*t, true), (*t, false)]).chain([(Tab::Bar, true)]).filter(|_| panel) {
-        let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (400, 3000), 1.0).unwrap(), LIGHT);
+        let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (40, 300), 0.1).unwrap(), LIGHT);
         let mut s = Settings::from_store(&Store::parse(""));
         let mut m = model(true);
         m.phase = Phase::Live;
@@ -557,8 +561,8 @@ fn walk(gpu: &Arc<Gpu>, dir: &Path, panel: bool) {
         busy: true,
         seen: false,
     };
-    for p in PAGES.into_iter().filter(|_| !panel) {
-        let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (920, 3000), 1.0).unwrap(), LIGHT);
+    for p in PAGES.into_iter().filter(|_| only == "walk-set") {
+        let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (92, 300), 0.1).unwrap(), LIGHT);
         let mut s = Settings::from_store(&Store::parse(""));
         s.quality = Quality::Custom;
         s.trusted.push(([1; 32], "iPhone".into()));
@@ -577,5 +581,56 @@ fn walk(gpu: &Arc<Gpu>, dir: &Path, panel: bool) {
             (format!("{}\npage {:?}\nfind {}", s.to_store().text(), d.page, d.find.as_ref().map_or(String::new(), |f| f.string())), a)
         });
     }
-    let _ = std::fs::write(dir.join(if panel { "walk-deck.txt" } else { "walk-set.txt" }), out);
+    let sets: [(&str, fn(&mut Model)); 4] = [
+        ("live two", |m| m.bar = Item::ALL.to_vec()),
+        ("live hidden", |m| {
+            m.wipe.hidden = true;
+            m.bar = Item::ALL.to_vec();
+        }),
+        ("live one", |m| {
+            m.feeds[1] = None;
+            m.rec = Some(Recording { secs: 5, waiting: false, paused: false, bytes: 1, raw: false });
+        }),
+        ("waiting", |m| {
+            m.phase = Phase::Waiting;
+            m.feeds = [None, None];
+        }),
+    ];
+    for (n, f) in sets.iter().filter(|_| only == "walk-live") {
+        let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (160, 90), 0.1).unwrap(), LIGHT);
+        let mut m = model(true);
+        m.phase = Phase::Live;
+        m.replay = Some((30, 9 << 20));
+        m.feeds = [Some(feed("iPad", (2732, 2048), "H.265")), Some(Feed { id: 2, ..feed("iPhone", (1180, 2556), "H.264") })];
+        f(&mut m);
+        let sz = |f: &Option<Feed>| f.as_ref().map(|f| f.view.size(f.size.0 as f32, f.size.1 as f32));
+        let (a, b) = compose(160.0, 90.0, m.arrange.into(), sz(&m.feeds[0]), sz(&m.feeds[1]), &m.wipe);
+        for (f, r) in m.feeds.iter_mut().zip([a, b]) {
+            if let Some(f) = f {
+                f.rect = r;
+            }
+        }
+        let mut s = Settings::from_store(&Store::parse(""));
+        looks(&mut m, &mut s);
+        m.profiles = s.profiles.iter().map(|p| (p.id, p.name.clone())).collect();
+        let first = s.clone();
+        let (mut o, mut d) = (Overlay::new(), Deck::new());
+        let mut now = 1000.0;
+        go(n.to_string(), &mut ui, &mut |ui, _, reset| {
+            if reset {
+                (s, o, d) = (first.clone(), Overlay::new(), Deck::new());
+            }
+            now += 300.0;
+            o.wake(now);
+            o.begin(ui, &m, now);
+            let _ = ui.paint(LIGHT.paper, 0, |ui| {
+                if o.page_wanted(&m) {
+                    o.page(ui, &m, &LIGHT);
+                }
+                o.over(ui, &m, &mut d, &mut s);
+            });
+            (s.to_store().text(), o.cmds.drain(..).map(|c| format!("[{c:?}]")).collect())
+        });
+    }
+    let _ = std::fs::write(dir.join(format!("{only}.txt")), out);
 }

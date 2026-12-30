@@ -1211,7 +1211,10 @@ impl Deck {
                 s.record = Record::ALL[n];
             }
         }
-        let (open, _) = self.section(ui, l, w, "replay", w.t("直前を保存", "Instant replay"), s.replay != 0, true);
+        let (open, back) = self.section(ui, l, w, "replay", w.t("直前を保存", "Instant replay"), s.replay != 0, true);
+        if back {
+            s.replay = 0;
+        }
         if open {
             if let Some(r) = l.block(w.t("直前を保存 リプレイ さかのぼって", "instant replay save last seconds"), 40.0) {
                 let i = REPLAY.iter().position(|q| *q == s.replay).unwrap_or(0);
