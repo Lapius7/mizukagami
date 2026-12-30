@@ -397,11 +397,13 @@ impl Painter {
     }
     /// 柔らかい影。重ねた角丸で近似する。
     pub fn shadow(&self, r: Rect, radius: f32, depth: f32, strength: f32) {
-        let n = 8;
+        let n = 14;
         for i in 0..n {
-            let g = depth * (1.0 - i as f32 / n as f32);
+            // 外側ほど薄くして、ふちが線に見えないようにする
+            let k = i as f32 / n as f32;
+            let g = depth * 1.3 * (1.0 - k) * (1.0 - 0.45 * k);
             let q = Rect::new(r.x - g, r.y - g + depth * 0.35, r.w + g * 2.0, r.h + g * 2.0);
-            self.fill(q, radius + g, Color(0.0, 0.0, 0.0, strength / n as f32));
+            self.fill(q, radius + g, Color(0.0, 0.0, 0.0, strength * 1.5 * (k + 0.05) / n as f32));
         }
     }
     pub fn clip<T>(&self, r: Rect, f: impl FnOnce() -> T) -> T {

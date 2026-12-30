@@ -1298,7 +1298,8 @@ impl Deck {
         let w = m.w;
         if !l.finding() {
             if m.feeds.iter().all(|f| f.is_none()) {
-                Self::empty(ui, m, l);
+                l.y += 12.0;
+                l.note(ui, w.t("端末がつながると、届いたコマ数や遅れがここに出ます", "Frame rate and delay appear here once a device connects"));
             }
             for (i, f) in m.feeds.iter().enumerate() {
                 let Some(f) = f else { continue };

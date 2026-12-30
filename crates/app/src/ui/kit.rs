@@ -207,7 +207,7 @@ impl Range {
     pub fn show(&self, v: f32) -> String {
         let s = format!("{:.*}", self.digits(), v * self.scale);
         let s = if s.trim_start_matches(['-', '0', '.']).is_empty() { s.trim_start_matches('-').to_string() } else { s };
-        format!("{s}{}{}", if self.unit.len() > 1 && !self.unit.starts_with('°') { " " } else { "" }, self.unit)
+        format!("{s}{}{}", if (self.unit.len() > 1 || self.unit == "s") && !self.unit.starts_with('°') { " " } else { "" }, self.unit)
     }
     fn clean(&self, v: f32) -> f32 {
         ((v / self.step).round() * self.step).clamp(self.lo, self.hi)

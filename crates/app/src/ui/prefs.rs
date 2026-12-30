@@ -301,25 +301,14 @@ impl Prefs {
         let fk = id("prefs-find");
         let step = ((ph - 62.0) / PAGES.len() as f32).clamp(30.0, 40.0);
         if side > 100.0 {
-            let q = Rect::new(10.0, 12.0, side - 20.0, 32.0);
-            let mut e = self.find.take().unwrap_or_default();
-            if ui.focus == fk && !e.string().is_empty() && ui.key(VK_ESCAPE) {
-                e = Edit::default();
-            }
-            ui.field("prefs-find", q, &mut e);
-            self.query = e.string().trim().to_lowercase();
-            if e.string().is_empty() && ui.focus != fk {
-                ui.p.icon(Rect::new(q.x + 8.0, q.y, 16.0, q.h), glyph::SEARCH, 12.0, t.soft);
-                ui.p.text(Rect::new(q.x + 32.0, q.y, q.w - 36.0, q.h), w.t("設定を探す", "Find a setting"), Font::new(13.0), t.soft);
-            }
-            self.find = Some(e);
+            self.search(ui, w, fk, Rect::new(10.0, 12.0, side - 20.0, 32.0));
         }
         if self.catch.is_none() && ui.popup.is_none() && !ui.typing() && ui.key(VK_ESCAPE) {
             self.asks.push(Ask::Close);
         }
         let mut to = None;
         for (i, p) in PAGES.iter().enumerate() {
-            let r = Rect::new(10.0, 54.0 + i as f32 * step, side - 20.0, step - 4.0);
+            let r = Rect::new(10.0, if side > 100.0 { 54.0 } else { 12.0 } + i as f32 * step, side - 20.0, step - 4.0);
             let k = id(("page", i));
             let (over, down, hit) = ui.press(k, r);
             let here = *p == self.page && self.query.is_empty();
@@ -366,7 +355,11 @@ impl Prefs {
         let first = ui.placed();
         ui.p.push_clip(area);
         let title = if rows.finding() { w.t("見つかった設定", "Results") } else { page_name(self.page, w) };
-        ui.p.text(Rect::new(x, rows.y, rows.w - 150.0, 40.0), title, Font::new(24.0).weight(600), t.ink);
+        ui.p.text(Rect::new(x, rows.y, rows.w * if side > 100.0 { 0.8 } else { 0.48 }, 40.0), title, Font::new(24.0).weight(600), t.ink);
+        if side < 100.0 {
+            // 狭い窓では、探す欄を見出しの横に置く
+            self.search(ui, w, fk, Rect::new(x + rows.w * 0.5, rows.y + 4.0, rows.w * 0.5 - 48.0, 32.0));
+        }
         if !rows.finding() && !matches!(self.page, Page::Share) {
             let q = Rect::new(x + rows.w - 40.0, rows.y + 2.0, 40.0, 36.0);
             let items = [w.t("このページを初期値に戻す", "Reset this page").to_string()];
@@ -394,6 +387,20 @@ impl Prefs {
             let th = (ph * ph / height).max(32.0);
             ui.p.fill(Rect::new(pw - 7.0, 4.0 + (ph - 8.0 - th) * off / self.max, 3.0, th), 1.5, t.press);
         }
+    }
+
+    fn search(&mut self, ui: &mut Ui, w: Words, k: u64, q: Rect) {
+        let mut e = self.find.take().unwrap_or_default();
+        if ui.focus == k && !e.string().is_empty() && ui.key(VK_ESCAPE) {
+            e = Edit::default();
+        }
+        ui.field("prefs-find", q, &mut e);
+        self.query = e.string().trim().to_lowercase();
+        if e.string().is_empty() && ui.focus != k {
+            ui.p.icon(Rect::new(q.x + 8.0, q.y, 16.0, q.h), glyph::SEARCH, 12.0, ui.t.soft);
+            ui.p.text(Rect::new(q.x + 32.0, q.y, q.w - 36.0, q.h), w.t("設定を探す", "Find a setting"), Font::new(13.0), ui.t.soft);
+        }
+        self.find = Some(e);
     }
 
     fn one(&mut self, p: Page, ui: &mut Ui, w: Words, s: &mut Settings, c: &Choices, r: &mut Rows) {
@@ -494,7 +501,7 @@ impl Prefs {
             }
         }
         let note = if c.hevc {
-            w.t("同じ通信量で細部が残ります。映らないときは切ってください", "More detail for the same bitrate. Turn off if the video fails")
+            w.t("同じ通信量で細部が残ります。映らないときは切ります", "More detail for the same bitrate. Turn off if the video fails")
         } else {
             w.t("この PC には H.265 の復号機能がありません", "This PC has no H.265 decoder")
         };
@@ -785,7 +792,7 @@ impl Prefs {
 
     fn stats(&mut self, ui: &mut Ui, w: Words, s: &mut Settings, r: &mut Rows) {
         r.say(ui, w.t("映像の上に出す数字です。グラフは、操作パネルの「状態」で見られます", "Numbers shown over the video. Graphs are in the panel under Status"), ui.t.soft);
-        let (x, wide) = (r.x, r.w.min(460.0));
+        let (x, wide) = (r.x, r.w);
         stats_rows(ui, w, s, |words, h| {
             if !r.hit(words) {
                 return None;
