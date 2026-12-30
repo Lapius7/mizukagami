@@ -109,10 +109,10 @@ impl Net {
     }
 
     /// 自分の PC の中だけで待つ。試験用。
-    pub fn local(port: u16, profile: &Arc<RwLock<Profile>>, key: &Identity, host: Arc<dyn Host>) -> Result<Net, Fail> {
+    pub fn local(port: u16, mdns: bool, profile: &Arc<RwLock<Profile>>, key: &Identity, host: Arc<dyn Host>) -> Result<Net, Fail> {
         let server = Server::start(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], port, profile.clone(), key.clone(), host).map_err(|_| Fail::Port)?;
-        let mdns = Mdns::start(&[Ipv4Addr::LOCALHOST], port, profile.clone()).map_err(|e| log(format!("mdns failed: {:?}", e.kind())));
-        Ok(Net { server, mdns: mdns.ok(), adapter: None })
+        let mdns = mdns.then(|| Mdns::start(&[Ipv4Addr::LOCALHOST], port, profile.clone()).ok()).flatten();
+        Ok(Net { server, mdns, adapter: None })
     }
 }
 

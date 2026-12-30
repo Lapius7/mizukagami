@@ -45,6 +45,10 @@ pub struct Opts {
     pub gpu: String,
     /// 試験でも本物の出力先を使う。消音した設定と一緒に使う。
     pub speaker: bool,
+    /// 試験でも mDNS に答える(127.0.0.1 の中だけ)。
+    pub mdns: bool,
+    /// Windows の音量ミキサーで消音にしたまま鳴らす。取り込みの試験用。
+    pub hush: bool,
     /// `秒:操作` の並び。
     pub script: Vec<(f64, String)>,
 }
@@ -53,6 +57,8 @@ const WM_NOTE: u32 = WM_APP + 1;
 const WM_NET: u32 = WM_APP + 2;
 const WM_SHOW: u32 = WM_APP + 3;
 const CLASS: PCWSTR = w!("MizukagamiMain");
+/// 試験用の窓。使っている最中のアプリと取り違えないよう、別の名前にする。
+const CLASS_TEST: PCWSTR = w!("MizukagamiTest");
 
 enum Ev {
     Move(i32, i32),
@@ -431,7 +437,8 @@ pub fn run(o: Opts) {
         TEST.set(o.test.is_some());
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let mutex = wide(&format!("Local\\{}", brand::ID));
-        let _one = windows::Win32::System::Threading::CreateMutexW(None, false, PCWSTR(mutex.as_ptr()));
+        let class = if o.test.is_some() { CLASS_TEST } else { CLASS };
+        let _one = o.test.is_none().then(|| windows::Win32::System::Threading::CreateMutexW(None, false, PCWSTR(mutex.as_ptr())));
         if o.test.is_none() && GetLastError() == ERROR_ALREADY_EXISTS {
             // すでに動いている方を手前に出す
             if let Ok(h) = FindWindowW(CLASS, None) {
@@ -441,6 +448,7 @@ pub fn run(o: Opts) {
             return;
         }
         log_to(&o.dir.join("log.txt"));
+        crate::audio::HUSH.store(o.hush, Relaxed);
         if o.test.is_some() && !o.speaker {
             *crate::audio::DUMP.lock().unwrap() = std::fs::File::create(o.dir.join("sound.f32")).ok();
         }
@@ -468,7 +476,7 @@ pub fn run(o: Opts) {
             lpfnWndProc: Some(proc),
             hInstance: inst,
             hIcon: icon,
-            lpszClassName: CLASS,
+            lpszClassName: class,
             ..Default::default()
         };
         RegisterClassExW(&c);
@@ -487,7 +495,7 @@ pub fn run(o: Opts) {
         // 窓は、主な画面の中央に出す
         let title = wide(&format!("{}({})", brand::NAME, brand::NAME_JA));
         let (ex, style) = (if o.test.is_some() { WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW } else { WS_EX_APPWINDOW }, WS_OVERLAPPEDWINDOW);
-        let hwnd = CreateWindowExW(ex, CLASS, PCWSTR(title.as_ptr()), style, if o.test.is_some() { 20000 } else { CW_USEDEFAULT }, 20000, 100, 100, None, None, Some(inst), None).unwrap();
+        let hwnd = CreateWindowExW(ex, class, PCWSTR(title.as_ptr()), style, if o.test.is_some() { 20000 } else { CW_USEDEFAULT }, 20000, 100, 100, None, None, Some(inst), None).unwrap();
         let dpi = GetDpiForWindow(hwnd) as f32 / 96.0;
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: 1, ..Default::default() });
         let sq = DWMWCP_DONOTROUND;
@@ -699,7 +707,7 @@ impl App {
         self.net = None;
         let host: Arc<dyn Host> = self.desk.clone();
         let r = match self.o.test {
-            Some(p) => Net::local(p, &self.profile, &self.key, host),
+            Some(p) => Net::local(p, self.o.mdns, &self.profile, &self.key, host),
             None => Net::start(&self.set.adapter, &self.profile, &self.key, host),
         };
         self.m.problem = match &r {

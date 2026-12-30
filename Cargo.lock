@@ -344,6 +344,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "probe"
+version = "0.0.1"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"

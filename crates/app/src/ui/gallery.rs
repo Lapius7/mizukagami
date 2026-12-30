@@ -183,7 +183,7 @@ fn at(x: f32, y: f32) -> impl Fn(&mut Input) {
 pub fn run(gpu: &Arc<Gpu>, dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     let std = (1120.0, 630.0);
-    let mut go = |name: &str, size, scale, theme, model, steps| overlay(gpu, dir, Shot { name: name.into(), size, scale, theme, model, steps });
+    let go = |name: &str, size, scale, theme, model, steps| overlay(gpu, dir, Shot { name: name.into(), size, scale, theme, model, steps });
     let none = || Vec::<(f64, Box<dyn Fn(&mut Input)>)>::new();
     let hover = |x: f32, y: f32| -> Vec<(f64, Box<dyn Fn(&mut Input)>)> { vec![(600.0, Box::new(at(x, y)))] };
     let with = |ja: bool, f: &dyn Fn(&mut Model)| {

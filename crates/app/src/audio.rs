@@ -47,6 +47,9 @@ pub fn outputs() -> Vec<Output> {
     }
 }
 
+/// 試験で、Windows 側を消音にしたまま鳴らす。
+pub static HUSH: AtomicBool = AtomicBool::new(false);
+
 /// 試験で、鳴らすはずだった音(48 kHz、2 チャンネル、f32)を残す先。
 pub static DUMP: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
@@ -232,6 +235,13 @@ impl Voice {
             let r: IAudioRenderClient = c.GetService()?;
             let mut m = Mixer::new(rate);
             let mut out: Vec<f32> = vec![];
+            if HUSH.load(Relaxed) {
+                let v: ISimpleAudioVolume = c.GetService()?;
+                v.SetMute(true, std::ptr::null())?;
+                if !v.GetMute()?.as_bool() {
+                    return Err(windows::Win32::Foundation::E_ABORT.into());
+                }
+            }
             c.Start()?;
             let mut checked = Instant::now();
             while self.idle() {

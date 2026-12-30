@@ -34,6 +34,26 @@ fn keep_running() {
 #[cfg(not(windows))]
 fn keep_running() {}
 
+/// 送った時刻を、別のプロセスと比べられる時計で残す。
+#[cfg(windows)]
+fn qpc_ms() -> f64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(v: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(v: *mut i64) -> i32;
+    }
+    let (mut c, mut f) = (0, 0);
+    unsafe {
+        QueryPerformanceCounter(&mut c);
+        QueryPerformanceFrequency(&mut f);
+    }
+    c as f64 * 1000.0 / f as f64
+}
+#[cfg(not(windows))]
+fn qpc_ms() -> f64 {
+    now_ns() as f64 / 1e6
+}
+
 fn main() {
     keep_running();
     let a: Vec<String> = std::env::args().collect();
@@ -104,6 +124,7 @@ fn main() {
     if let Some(v) = &mut video {
         let turn = num("--rotate", 0.0);
         let stall = num("--stall", 0.0);
+        let mut marks = get("--marks").map(|_| String::new());
         let corrupt = num("--corrupt", 0.0) as u64;
         let mut which = 0;
         let mut k = 0;
@@ -134,11 +155,17 @@ fn main() {
                     bad.0[(n / 3 + j * 97) % n] ^= 0x5a;
                 }
             }
+            if let Some(m) = &mut marks {
+                m.push_str(&format!("{} {:.3}\n", (k - 1) % clips[w].frames.len(), qpc_ms()));
+            }
             if v.frame(&bad, t + CLOCK_SHIFT).is_err() {
                 println!("video closed at {sent}");
                 break;
             }
             sent += 1;
+        }
+        if let (Some(m), Some(p)) = (marks, get("--marks")) {
+            let _ = std::fs::write(p, m);
         }
     } else {
         until(end);
