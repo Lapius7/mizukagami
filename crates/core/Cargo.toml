@@ -1,0 +1,28 @@
+[package]
+name = "receiver-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AirPlay mirroring receiver protocol, demuxing and media helpers"
+
+[lib]
+name = "receiver_core"
+
+[dependencies]
+aes = "0.8"
+ctr = "0.9"
+cbc = "0.1"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+aes-gcm = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = "2"
+num-bigint = "0.4"
+getrandom = "0.2"
+socket2 = { version = "0.5", features = ["all"] }
+
+[build-dependencies]
+cc = "1"

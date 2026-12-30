@@ -1,0 +1,13 @@
+[package]
+name = "test-sender"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Simulated AirPlay mirroring client for loopback tests"
+
+[dependencies]
+receiver-core = { path = "../core" }
+ed25519-dalek = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+num-bigint = "0.4"

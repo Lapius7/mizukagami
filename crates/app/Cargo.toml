@@ -1,0 +1,13 @@
+[package]
+name = "receiver-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "receiver"
+path = "src/main.rs"
+
+[dependencies]
+receiver-core = { path = "../core" }
