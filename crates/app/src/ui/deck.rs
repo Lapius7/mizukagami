@@ -178,6 +178,9 @@ struct List {
     w: f32,
     find: String,
     hits: usize,
+    /// 探しているときの見出し。最初に見つかった項目の上に置く。
+    under: Option<String>,
+    caps: Vec<(f32, String)>,
 }
 
 impl List {
@@ -189,6 +192,13 @@ impl List {
             return None;
         }
         self.hits += 1;
+        if self.finding() {
+            if let Some(s) = self.under.take() {
+                self.y += if self.caps.is_empty() { 0.0 } else { 10.0 };
+                self.caps.push((self.y, s));
+                self.y += 28.0;
+            }
+        }
         let r = Rect::new(self.x, self.y, self.w, h);
         self.y += h;
         Some(r)
@@ -211,6 +221,13 @@ impl List {
         ui.p.text(Rect::new(self.x, self.y + 2.0, self.w, h), s, f, ui.t.soft);
         self.y += h + 8.0;
     }
+}
+
+/// 左右の反転。真ん中の線を挟んで、三角を向かい合わせる。
+fn flip_icon(p: &Painter, r: Rect, c: Color) {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    p.path(&[(x - 2.5, y - 6.0), (x - 2.5, y + 6.0), (x - 9.0, y + 6.0)], true, None, Some((c, 1.2)));
+    p.path(&[(x + 2.5, y - 6.0), (x + 2.5, y + 6.0), (x + 9.0, y + 6.0)], true, Some(c), None);
 }
 
 fn split(r: Rect, n: usize, gap: f32) -> impl Fn(usize) -> Rect {
@@ -276,11 +293,15 @@ impl Deck {
         ui.p.push_clip(area);
         scroll = scroll.clamp(0.0, self.max);
         let off = ui.ease(id(("deck-scroll", key)), scroll, 70.0);
-        let mut l = List { x, y: top + 4.0 - (off * ui.p.scale).round() / ui.p.scale, w: inner, find: self.query.to_lowercase(), hits: 0 };
+        let mut l = List { x, y: top + 4.0 - (off * ui.p.scale).round() / ui.p.scale, w: inner, find: self.query.to_lowercase(), hits: 0, under: None, caps: vec![] };
         let from = l.y;
         if l.finding() {
             for t in TABS {
+                l.under = Some(tab_name(t, w).into());
                 self.tab(t, ui, m, s, &mut l, cmds);
+            }
+            for (y, s) in &l.caps {
+                ui.p.text(Rect::new(x, *y, inner, 28.0), s, Font::new(12.0).weight(600), t.soft);
             }
             if l.hits == 0 {
                 ui.p.text(Rect::new(x, l.y + 8.0, inner, 28.0), w.t("見つかりません", "Nothing found"), Font::new(13.0), t.soft);
@@ -318,8 +339,9 @@ impl Deck {
     fn head(&mut self, ui: &mut Ui, m: &Model, s: &mut Settings, r: Rect, x: f32, inner: f32, cmds: &mut Vec<Cmd>) {
         let (w, t) = (m.w, ui.t);
         let k = id("deck-tabs");
+        let step = ((inner - 66.0) / TABS.len() as f32).min(38.0);
         for (i, tab) in TABS.iter().enumerate() {
-            let q = Rect::new(x - 6.0 + 38.0 * i as f32, r.y + 8.0, 36.0, 36.0);
+            let q = Rect::new(x - 6.0 + step * i as f32, r.y + 8.0, step - 2.0, 36.0);
             let on = s.tab == *tab && self.query.is_empty();
             if ui.icon_sized(("deck-tab", i), q, tab_icon(*tab), 16.0, tab_name(*tab, w), on) {
                 s.tab = *tab;
@@ -327,10 +349,10 @@ impl Deck {
                 self.find = None;
             }
             if *tab == Tab::Layout {
-                arrange_icon(&ui.p, ArrangeKey::Wipe, Rect::new(q.x + 8.0, q.y + 11.0, 20.0, 14.0), if on { t.accent } else { t.ink });
+                arrange_icon(&ui.p, ArrangeKey::Wipe, Rect::new(q.x + q.w / 2.0 - 10.0, q.y + 11.0, 20.0, 14.0), if on { t.accent } else { t.ink });
             }
             let on = ui.ease(id((k, i)), on as u8 as f32, 140.0);
-            ui.p.fill(Rect::new(q.x + 18.0 - 8.0 * on, q.bottom() - 1.0, 16.0 * on, 2.0), 1.0, t.accent.a(on));
+            ui.p.fill(Rect::new(q.x + q.w / 2.0 - 8.0 * on, q.bottom() - 1.0, 16.0 * on, 2.0), 1.0, t.accent.a(on));
         }
         let end = x + inner + 6.0;
         if ui.icon_sized("deck-close", Rect::new(end - 36.0, r.y + 8.0, 36.0, 36.0), glyph::CLOSE, 11.0, &(w.t("閉じる", "Close").to_string() + &hint(m, Action::Deck)), false) {
@@ -501,6 +523,7 @@ impl Deck {
         let w = m.w;
         let i = self.who;
         let Some(f) = m.feeds[i].clone() else { return Self::empty(ui, m, l) };
+        l.under = Some(format!("{}  {}", tab_name(Tab::Video, w), f.name));
         self.tiles(ui, m, l);
         let v = f.view;
         let mut nv = v;
@@ -525,15 +548,31 @@ impl Deck {
             }
         } else {
             let n = quick.iter().filter(|q| q.4).count();
-            let cell = split(Rect::new(l.x, l.y, l.w, 40.0), n, 6.0);
+            let cell = split(Rect::new(l.x, l.y, l.w, 54.0), n, 6.0);
             for (j, (k, n, g, on, _)) in quick.iter().filter(|q| q.4).enumerate() {
                 let r = cell(j);
                 if ui.tile(("quick", k), r, *on, n) {
                     self.quick(k, i, v, &mut nv, &mut first, cmds);
                 }
-                ui.p.icon(r, *g, 16.0, if *on { ui.t.accent } else if *k == "off" { ui.t.danger } else { ui.t.ink });
+                let c = if *on { ui.t.accent } else if *k == "off" { ui.t.danger } else { ui.t.ink };
+                let q = Rect::new(r.x, r.y + 6.0, r.w, 26.0);
+                if *k == "flip" {
+                    flip_icon(&ui.p, q, c);
+                } else {
+                    ui.p.icon(q, *g, 16.0, c);
+                }
+                let short = match *k {
+                    "main" => w.t("入れ替え", "Swap"),
+                    "hide" if hidden => w.t("出す", "Show"),
+                    "hide" => w.t("隠す", "Hide"),
+                    "turn" => w.t("回転", "Rotate"),
+                    "flip" => w.t("反転", "Flip"),
+                    "cam" => w.t("カメラ", "Camera"),
+                    _ => w.t("切断", "End"),
+                };
+                ui.p.text(Rect::new(r.x - 2.0, r.y + 32.0, r.w + 4.0, 16.0), short, Font::new(10.5).center(), if *k == "off" { ui.t.danger } else { c.a(0.86) });
             }
-            l.y += 48.0;
+            l.y += 62.0;
         }
 
         let whole = v.crop == [0.0; 4] && v.zoom == 1.0;
@@ -559,7 +598,8 @@ impl Deck {
                 let (sw, sh) = nv.size(f.size.0 as f32, f.size.1 as f32);
                 let y = l.y + 4.0;
                 ui.p.text(Rect::new(l.x, y, l.w, 32.0), &format!("{sw:.0} × {sh:.0}"), Font::new(12.5).weight(500).tabular(), ui.t.soft);
-                let b = split(Rect::new(l.x + l.w - 200.0, y, 200.0, 32.0), 2, 6.0);
+                let bw = (l.w - 92.0).min(200.0);
+                let b = split(Rect::new(l.x + l.w - bw, y, bw, 32.0), 2, 6.0);
                 if ui.icon_label("undo", b(0), glyph::UNDO, w.t("戻す", "Undo"), if m.undo { Look::Plain } else { Look::Off }) && m.undo {
                     cmds.push(Cmd::Undo(i));
                 }
@@ -736,6 +776,7 @@ impl Deck {
         let w = m.w;
         for i in 0..2 {
             let Some(f) = &m.feeds[i] else { continue };
+            l.under = Some(format!("{}  {}", tab_name(Tab::Sound, w), f.name));
             if !l.finding() {
                 ui.p.text(Rect::new(l.x, l.y + 4.0, l.w - 80.0, 26.0), &f.name, Font::new(13.0).weight(600), ui.t.ink);
                 let t = if f.quiet { w.t("音が届いていません", "No sound arriving").to_string() } else if f.audio_ms > 0 { format!("{} ms", f.audio_ms) } else { String::new() };
@@ -756,6 +797,7 @@ impl Deck {
             }
             l.gap(6.0);
         }
+        l.under = Some(tab_name(Tab::Sound, w).into());
         if m.feeds.iter().all(|f| f.is_none()) {
             Self::empty(ui, m, l);
         }
