@@ -670,12 +670,34 @@ pub struct App {
     inside_only: bool,
     /// 試験で、前に書き出した設定。
     dumped: String,
+    /// 起動したときに選んでいた GPU。
+    gpu_was: String,
+    /// 閉じたあと、自分を開き直す。
+    again: bool,
+    gpu_at: f64,
     levels_at: f64,
     listen_at: f64,
     half: Option<u16>,
     /// 毎回番号を求める設定で、いま通している端末。
     pass: Option<f64>,
 }
+
+/// 自分をもう一度起動する。試験の台本は 1 度だけにする。
+fn reopen(shown: bool) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut a: Vec<String> = std::env::args().skip(1).filter(|a| a != AGAIN && a != "--background").collect();
+    if let Some(i) = a.iter().position(|a| a == "--do") {
+        a.drain(i..(i + 2).min(a.len()));
+    }
+    a.push(AGAIN.into());
+    if !shown {
+        a.push("--background".into());
+    }
+    if let Err(e) = std::process::Command::new(exe).args(a).spawn() {
+        log(format!("reopen failed: {e}"));
+    }
+}
+const AGAIN: &str = "--again";
 
 /// 同じ設定を 2 つの版で同時に使わないよう、動くのは 1 つだけにする。
 /// 同じ exe が動いていればそちらを手前に出し、別の版なら、閉じてよいかを尋ねる。
@@ -1022,12 +1044,16 @@ pub fn run(o: Opts) {
             relink: false,
             inside_only: false,
             dumped: String::new(),
+            gpu_was: String::new(),
+            again: false,
+            gpu_at: 0.0,
             levels_at: 0.0,
             listen_at: 0.0,
             half: None,
             pass: None,
             o,
         };
+        app.gpu_was = app.set.gpu.clone();
         app.write();
         app.theme();
         if app.set.topmost {
@@ -1052,6 +1078,9 @@ pub fn run(o: Opts) {
         }
         if !(app.o.background && app.icon) {
             let _ = ShowWindow(hwnd, if app.o.test.is_some() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
+        }
+        if std::env::args().any(|a| a == AGAIN) {
+            app.toast(app.m.w.t("開き直しました。端末からもう一度つないでください", "Reopened. Connect from your device again").into(), Tone::Info, None);
         }
         app.connect();
         let mut handle = HANDLE::default();
@@ -1107,6 +1136,13 @@ pub fn run(o: Opts) {
         app.stage.stop();
         SetThreadExecutionState(ES_CONTINUOUS);
         log("bye");
+        if app.again {
+            // 次の自分が二重起動と見なさないよう、印を先に離す
+            if let Some(h) = _one {
+                let _ = CloseHandle(h);
+            }
+            reopen(IsWindowVisible(app.hwnd).as_bool());
+        }
     }
 }
 
@@ -1342,6 +1378,26 @@ impl App {
         self.dirty = true;
     }
 
+    /// ドライバーの更新などで GPU の装置が失われると、もう何も描けない。設定を書いて開き直す。
+    fn gpu_check(&mut self, now: f64) {
+        if now - self.gpu_at < 500.0 || self.quit {
+            return;
+        }
+        self.gpu_at = now;
+        if !self.desk.gpu.lost() {
+            return;
+        }
+        log("gpu device lost");
+        // 開き直してもすぐ失われるなら、繰り返さない
+        self.again = !(std::env::args().any(|a| a == AGAIN) && now - self.start < 30_000.0);
+        self.quit = true;
+        if !self.again && self.o.test.is_none() {
+            let t = wide(self.m.w.t("GPU が応答しなくなったため終了します。\nPC を再起動するか、設定で別の GPU を選んでください。", "The GPU stopped responding, so the app will close.\nRestart the PC or choose another GPU in Settings."));
+            let n = wide(brand::NAME);
+            unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), PCWSTR(n.as_ptr()), MB_ICONWARNING) };
+        }
+    }
+
     fn wait(&mut self) -> u32 {
         self.draws.1 += 1;
         let now = ms();
@@ -1418,6 +1474,7 @@ impl App {
             self.aside(w, e);
         }
         self.glide();
+        self.gpu_check(now);
         self.watch(now);
         self.sync();
         if std::mem::take(&mut self.check) {
@@ -2513,7 +2570,13 @@ impl App {
                 FULL.set(false);
                 self.m.full = false;
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW).0 as isize);
-                let _ = SetWindowPlacement(self.hwnd, &p);
+                if self.o.test.is_some() {
+                    // SetWindowPlacement は、画面の外の場所を画面の中へ直してしまう
+                    let r = p.rcNormalPosition;
+                    let _ = SetWindowPos(self.hwnd, None, 20000, 20000, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                } else {
+                    let _ = SetWindowPlacement(self.hwnd, &p);
+                }
                 let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 self.sync_size();
                 // 全画面の間に端末を回していたら、いまの向きに合わせる
@@ -2709,6 +2772,7 @@ impl App {
                     }
                 });
             }
+            "again" => (self.again, self.quit) = (true, true),
             "max" => self.run(Cmd::Maximize),
             "min" | "restore" => unsafe {
                 // 小さくした窓の札が画面の隅に出ないよう、先に見えなくしておく

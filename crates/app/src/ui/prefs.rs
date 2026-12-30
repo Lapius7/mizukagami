@@ -26,6 +26,8 @@ pub struct Choices {
     pub busy: bool,
     /// 設定の窓が画面共有に写る。
     pub seen: bool,
+    /// いま使っている GPU の選び方。
+    pub gpu: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -36,6 +38,8 @@ pub enum Ask {
     License,
     Log,
     Close,
+    /// アプリを閉じて開き直す。
+    Reopen,
     Autostart(bool),
     /// 操作パネルを開く。
     Deck(Tab),
@@ -530,6 +534,13 @@ impl Prefs {
             }
             if back {
                 s.gpu.clear();
+            }
+        }
+        if s.gpu != c.gpu {
+            if let Some((q, _)) = r.row(ui, w.t("GPU を切り替える", "Switch the GPU"), if c.busy { w.t("開き直します。ミラーリングはいったん切れます", "Reopens the app. Mirroring will stop") } else { w.t("アプリを開き直します", "Reopens the app") }, 150.0, None) {
+                if ui.button("reopen", q, w.t("今すぐ開き直す", "Reopen now"), Look::Primary) {
+                    self.asks.push(Ask::Reopen);
+                }
             }
         }
         self.link(ui, w, r, w.t("明るさ、色、切り抜き、向き", "Brightness, color, crop and rotation"), w.t("端末ごとに、映像を見ながら変えます", "Set per device while watching the video"), Tab::Video);

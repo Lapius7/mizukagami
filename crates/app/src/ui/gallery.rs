@@ -200,6 +200,7 @@ pub fn prefs(gpu: &Arc<Gpu>, dir: &Path, name: &str, page: Page, ja: bool, t: Pa
         autostart: false,
         busy: false,
         seen: !s.hide_settings,
+        gpu: s.gpu.clone(),
     };
     let mut p = Prefs::new();
     p.page = page;
@@ -560,6 +561,7 @@ fn walk(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
         autostart: false,
         busy: true,
         seen: false,
+        gpu: "b".into(),
     };
     for p in PAGES.into_iter().filter(|_| only == "walk-set") {
         let mut ui = Ui::new(Painter::new(gpu, Kind::Image, (92, 300), 0.1).unwrap(), LIGHT);

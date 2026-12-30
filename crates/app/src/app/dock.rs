@@ -326,7 +326,7 @@ impl App {
         let (busy, auto) = (!self.sources.is_empty(), self.startup.get());
         if let Some(s) = &mut self.prefs {
             let seen = s.choices.seen;
-            s.choices = Choices { adapters, outputs, gpus, monitors: mons, hevc: crate::decode::has_hevc(), folder, port, autostart: auto, busy, seen };
+            s.choices = Choices { adapters, outputs, gpus, monitors: mons, hevc: crate::decode::has_hevc(), folder, port, autostart: auto, busy, seen, gpu: self.gpu_was.clone() };
         }
     }
     /// 音の出力先を調べる。時間が掛かることがあるので、画面を待たせない。
@@ -368,6 +368,7 @@ impl App {
         for a in asks {
             match a {
                 Ask::Close => self.prefs_close(),
+                Ask::Reopen => (self.again, self.quit) = (true, true),
                 Ask::PickFolder => self.run(Cmd::PickFolder),
                 Ask::OpenFolder => self.run(Cmd::OpenFolder),
                 Ask::PickImage => self.run(Cmd::PickImage),
