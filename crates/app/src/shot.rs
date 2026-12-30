@@ -28,9 +28,12 @@ pub fn take(gpu: &Gpu, scene: &Scene) -> Result<Image> {
     let (cw, ch) = (scene.size.0 as f32, scene.size.1 as f32);
     let rects = scene.layers(&frames, scene.views(&frames), [None, None], (cw, ch), |r| r.map(|r| r.map(|r| (r, 1.0))));
     let l = rects.first().ok_or(E_FAIL)?;
-    let scale = l.view.size(l.frame.info.width as f32, l.frame.info.height as f32).1 / l.rect.h.max(1.0);
+    let own = l.view.size(l.frame.info.width as f32, l.frame.info.height as f32);
+    let scale = own.1 / l.rect.h.max(1.0);
     let scale = scale.min(8192.0 / cw.max(ch));
-    let (w, h) = ((cw * scale).round().max(1.0) as u32, (ch * scale).round().max(1.0) as u32);
+    // 窓の大きさは画素で丸まっているので、映像とほぼ同じになったら映像に合わせる。1 画素の差で引き伸ばさない
+    let snap = |v: f32, own: f32| if (v - own).abs() <= 3.0 { own } else { v }.round().max(1.0) as u32;
+    let (w, h) = (snap(cw * scale, own.0), snap(ch * scale, own.1));
     let t = gpu.target(w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
     let comp = Compositor::new(gpu)?;
     draw(gpu, &comp, &t.rtv, (w as f32, h as f32), scene);
