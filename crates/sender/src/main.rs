@@ -88,17 +88,34 @@ fn main() {
     let end = start + (secs * 1e9) as u64;
     let at = std::thread::spawn({
         let (loss, jitter) = (num("--loss", 0.0), num("--jitter", 0.0));
+        // `--remake 秒`: 別のアプリへ切り替えたときのように、音の通り道だけを何度も作り直す
+        let (remake, c) = (num("--remake", 0.0), c.clone());
         move || {
             let Some((a, u)) = &mut audio else { return };
             a.answer_resends();
             let mut seed = 1u32;
+            let (mut made, mut fresh, mut turns) = (now_ns(), false, 0usize);
             for i in 0u64.. {
                 let t = start + i * 480 * 1_000_000_000 / 44100;
                 if t > end {
                     break;
                 }
+                if remake > 0.0 && t > made && (t - made) as f64 > remake * 1e9 {
+                    let mut c = c.lock().unwrap();
+                    // 終わりの知らせがある場合とない場合、間が空く場合と空かない場合
+                    if turns % 2 == 0 {
+                        c.teardown(&[96]).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis([0, 40, 300, 900][turns % 4]));
+                    *a = c.audio(8, 480).unwrap();
+                    a.answer_resends();
+                    (made, fresh, turns) = (now_ns(), true, turns + 1);
+                }
+                if t + 20_000_000 < now_ns() {
+                    continue;
+                }
                 until(t);
-                if i % 92 == 0 {
+                if i % 92 == 0 || std::mem::take(&mut fresh) {
                     let _ = a.sync(t + CLOCK_SHIFT);
                 }
                 let p = a.make(&u[i as usize % u.len()]);
@@ -112,6 +129,9 @@ fn main() {
                 if jitter > 0.0 && i % 50 == 0 {
                     std::thread::sleep(Duration::from_secs_f64(jitter / 1000.0));
                 }
+            }
+            if turns > 0 {
+                println!("audio remade {turns} times");
             }
         }
     });

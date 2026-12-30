@@ -341,11 +341,17 @@ impl Shared {
 struct Stream {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    /// 待っているところを起こすための口。
+    wake: Vec<UdpSocket>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // 次の期限まで待たせると、作り直すたびに音の空きが伸びる
+        for w in &self.wake {
+            let _ = w.local_addr().and_then(|a| w.send_to(&[0], a));
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -741,7 +747,7 @@ impl State<'_> {
                 let stop = Arc::new(AtomicBool::new(false));
                 let (peer, c, s) = (SocketAddr::new(self.peer, p), clock.clone(), stop.clone());
                 let t = std::thread::spawn(move || ntp::run(sock, peer, c, s));
-                time = Some(Stream { stop, threads: vec![t] });
+                time = Some(Stream { wake: vec![], stop, threads: vec![t] });
             }
         }
         res.set("timingPort", local as u64).set("eventPort", 0u64);
@@ -778,7 +784,7 @@ impl State<'_> {
                         }
                     }
                 });
-                s.video = Some(Stream { stop, threads: vec![t.ok()?] });
+                s.video = Some(Stream { stop, threads: vec![t.ok()?], wake: vec![] });
             }
             96 => {
                 s.audio = None;
@@ -806,11 +812,12 @@ impl State<'_> {
                 s.sink.audio_start(format);
                 let peer = self.peer;
                 let ctl2 = ctl.try_clone().ok()?;
+                let wake = [data.try_clone(), ctl.try_clone()].into_iter().flatten().collect();
                 let (a1, a2, s1, s2) = (a.clone(), a.clone(), stop.clone(), stop.clone());
                 let to = remote.map(|p| SocketAddr::new(peer, p));
                 let t1 = std::thread::Builder::new().name("audio".into()).spawn(move || audio_data(data, ctl2, peer, to, a1, s1, old));
                 let t2 = std::thread::Builder::new().name("audio-ctl".into()).spawn(move || audio_control(ctl, peer, a2, s2));
-                s.audio = Some((Stream { stop, threads: [t1.ok(), t2.ok()].into_iter().flatten().collect() }, a));
+                s.audio = Some((Stream { stop, threads: [t1.ok(), t2.ok()].into_iter().flatten().collect(), wake }, a));
             }
             _ => return None,
         }
@@ -1155,7 +1162,7 @@ fn audio_data(
             }
         }
         match data.recv_from(&mut b) {
-            Ok((n, from)) if from.ip() == peer => {
+            Ok((n, from)) if from.ip() == peer && !stop.load(Ordering::Acquire) => {
                 let mut a = a.lock().unwrap();
                 a.arrived(&b[..n]);
                 a.packet(&b[..n]);
@@ -1164,6 +1171,7 @@ fn audio_data(
                     seq = seq.wrapping_add(1);
                 }
             }
+            Ok(_) if stop.load(Ordering::Acquire) => {}
             Ok(_) => a.lock().unwrap().seen.stranger += 1,
             Err(e) if is_timeout(&e) => {}
             Err(e) => {
@@ -1184,7 +1192,7 @@ fn audio_control(ctl: UdpSocket, peer: IpAddr, a: Arc<Mutex<Audio>>, stop: Arc<A
     let mut b = [0u8; MAX_PACKET + 5];
     while !stop.load(Ordering::Acquire) {
         match ctl.recv_from(&mut b) {
-            Ok((n, from)) if from.ip() == peer && n >= 4 => match b[1] & 0x7f {
+            Ok((n, from)) if from.ip() == peer && n >= 4 && !stop.load(Ordering::Acquire) => match b[1] & 0x7f {
                 0x54 if n >= 20 => {
                     let rtp = u32::from_be_bytes(b[4..8].try_into().unwrap());
                     let t = u64::from_be_bytes(b[8..16].try_into().unwrap());
