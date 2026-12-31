@@ -417,7 +417,7 @@ impl Overlay {
         if k < 1.0 {
             (shown, ui.busy) = (true, true);
             for q in m.feeds.iter().flatten().filter_map(|f| f.rect) {
-                ui.p.fill(Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale), 0.0, Color(1.0, 1.0, 1.0, (1.0 - k) * if ui.still { 0.12 } else { 0.30 }));
+                ui.p.fill(Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale), 0.0, Color(1.0, 1.0, 1.0, (1.0 - k) * if ui.still { 0.10 } else { 0.22 }));
             }
         }
         if m.deck {
@@ -1036,6 +1036,9 @@ impl Overlay {
                     ui.p.push_fade(a);
                     ui.p.shadow(r, radius, 12.0, 0.30);
                     ui.p.picture(&p, r, radius);
+                    // 光は、縮んでいく絵の上にも残す。1 コマだけ光って見えないように
+                    let k = motion::FLASH.after((ui.now - self.flash) as f32);
+                    ui.p.fill(r, radius, Color(1.0, 1.0, 1.0, (1.0 - k) * 0.22));
                     ui.p.stroke(r, radius, Color(1.0, 1.0, 1.0, 0.16), 1.0);
                     ui.p.pop_fade(a);
                 }

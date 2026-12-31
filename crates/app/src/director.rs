@@ -15,6 +15,8 @@ const CROSS: f32 = 90.0;
 /// 切れた映像は、このぶんだけ小さく沈む。
 const SINK: f32 = 0.03;
 const LIFT: f32 = 0.018;
+/// 端末へ戻るとき、残りがこの割合になったら着いたことにする。ばねの最後のにじり寄りを待たない。
+const REST: f32 = 0.015;
 
 #[derive(Default)]
 pub struct Director {
@@ -162,7 +164,15 @@ impl Body {
         if self.still() && s == 1.0 {
             return (self.rest, self.to[4] * w.min(h));
         }
-        let v: [f32; 5] = std::array::from_fn(|i| self.to[i] + self.off[i].now);
+        // 着いたことにする所で、ずれがちょうどなくなるように寄せる
+        let k = match self.exit {
+            Some(Exit::Dock) => {
+                let d = (self.distance() / self.far).max(1e-4);
+                ((d - REST) / (1.0 - REST) / d).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        let v: [f32; 5] = std::array::from_fn(|i| self.to[i] + self.off[i].now * k);
         let (rw, rh) = ((v[2] * w * s).max(1.0), (v[3] * h * s).max(1.0));
         // 動いている間は、端を画素に揃えずになめらかに描く
         (Rect::new(v[0] * w - rw / 2.0, v[1] * h - rh / 2.0, rw, rh), (v[4] * w.min(h) * s).max(0.02))
@@ -385,8 +395,8 @@ impl Director {
                     let k = 1.0 - b.distance() / b.far;
                     if e == Exit::Dock {
                         // 端末に収まってから、画面が消える
-                        b.pic.set((1.0 - smooth(k, 0.84, 0.95)).min(b.pic.now));
-                        if b.still() || k > 0.985 {
+                        b.pic.set((1.0 - smooth(k, 0.88, 0.985)).min(b.pic.now));
+                        if b.still() || k >= 1.0 - REST {
                             b.alpha.set(0.0);
                         }
                     } else {
