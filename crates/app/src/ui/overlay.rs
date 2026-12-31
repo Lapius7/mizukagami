@@ -420,14 +420,29 @@ impl Overlay {
                 ui.p.fill(Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale), 0.0, Color(1.0, 1.0, 1.0, (1.0 - k) * if ui.still { 0.10 } else { 0.22 }));
             }
         }
-        if m.deck {
+        // 窓の中のパネルは、置いてある側の端から出入りする
+        let k = ui.go(id("deck-in"), m.deck as u8 as f32, if m.deck { motion::TURN } else { motion::LEAVE });
+        if m.deck || k > 0.0 {
             shown = true;
+            let panel = if m.deck { panel } else {
+                let pw = if w < WIDTH + 200.0 { w } else { WIDTH };
+                Rect::new(if left { 0.0 } else { w - pw }, 0.0, pw, h)
+            };
+            let input = (!m.deck).then(|| std::mem::take(&mut ui.input));
+            let away = if ui.still { 0.0 } else { (1.0 - k) * panel.w * if left { -1.0 } else { 1.0 } };
+            ui.p.push_shift(away, 0.0);
+            ui.p.push_fade(if ui.still { k } else { 1.0 });
             let pal = std::mem::replace(&mut ui.t, if m.dark { DARK } else { LIGHT });
             if ui.input.pressed && ui.over(&panel) {
                 self.press_at = None;
             }
             deck.draw(ui, m, set, panel, &mut self.cmds);
             ui.t = pal;
+            ui.p.pop_fade(if ui.still { k } else { 1.0 });
+            ui.p.pop_pose();
+            if let Some(i) = input {
+                ui.input = i;
+            }
         }
         // ワイプや操作部に触れていなければ、窓を動かす・全画面にする
         if self.drag.is_none() && ui.active == 0 && ui.popup.is_none() {

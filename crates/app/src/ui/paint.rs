@@ -569,6 +569,7 @@ impl Painter {
     }
     pub fn icon(&self, r: Rect, code: u16, size: f32, c: Color) {
         let f = Font { icon: true, ..Font::new(size).center() };
-        self.text(r, &String::from_utf16_lossy(&[code]), f, c);
+        // 行の高さより低い欄に入れると下へずれるので、上下へ同じだけ広げて中央に置く
+        self.text(Rect::new(r.x, r.y - size, r.w, r.h + size * 2.0), &String::from_utf16_lossy(&[code]), f, c);
     }
 }

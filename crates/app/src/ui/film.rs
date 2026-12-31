@@ -206,7 +206,7 @@ impl Film {
                 self.m.wipe.hidden = false;
                 self.m.toasts.clear();
             }
-            Cmd::Arrange(a) => self.m.arrange = a,
+            Cmd::Arrange(a) => (self.m.arrange, self.set.arrange) = (a, a),
             Cmd::Wipe(w) => self.m.wipe = w,
             Cmd::WipeDone(v) => {
                 let v = if v[0].hypot(v[1]) < 200.0 * self.dpi { [0.0; 2] } else { v };
@@ -549,6 +549,37 @@ pub fn motions(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
         f.glide((700.0, 220.0), 50.0);
         f.wait(500.0);
         f.roll(&dir.join("rec"), 60.0, (0.0, 2600.0), &[cue(60.0, |f| f.act(Cmd::Do(Action::Record))), cue(1500.0, |f| f.act(Cmd::Do(Action::Record))), cue(2100.0, |f| f.saved())]);
+    }
+    if want("panel") {
+        let mut f = two();
+        f.m.full = true;
+        f.set.tab = Tab::Video;
+        f.roll(
+            &dir.join("panel"),
+            60.0,
+            (0.0, 3300.0),
+            &[
+                cue(60.0, |f| f.act(Cmd::Deck(true))),
+                cue(700.0, |f| f.set.tab = Tab::Layout),
+                cue(1100.0, |f| f.act(Cmd::Arrange(ArrangeKey::Side))),
+                cue(1500.0, |f| f.set.tab = Tab::Capture),
+                cue(1580.0, |f| f.set.tab = Tab::Sound),
+                cue(2100.0, |f| f.set.tab = Tab::Video),
+                cue(2800.0, |f| f.act(Cmd::Deck(false))),
+            ],
+        );
+    }
+    if want("fold") {
+        let mut f = two();
+        f.m.full = true;
+        f.set.tab = Tab::Video;
+        f.act(Cmd::Deck(true));
+        f.wait(900.0);
+        // 「切り抜き」と「色」の見出しを押して畳み、また開く
+        let head = |f: &mut Film| f.click();
+        f.glide((1100.0, 324.0), 1.0);
+        f.wait(50.0);
+        f.roll(&dir.join("fold"), 60.0, (0.0, 1500.0), &[cue(60.0, head), cue(600.0, head), cue(700.0, head), cue(800.0, head)]);
     }
     if want("mash") {
         // 動きの途中で、次の操作を重ねる

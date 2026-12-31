@@ -422,7 +422,7 @@ fn decks(gpu: &Arc<Gpu>, dir: &Path) {
     deck(gpu, dir, "deck-capture-paused-en", Tab::Capture, false, DARK, (WIDTH, 860.0), 1.0, |m, s| { full(m, s); m.rec = Some(Recording { secs: 3754, waiting: false, paused: true, bytes: 3120 << 20, raw: false }); }, &[]);
     deck(gpu, dir, "deck-status-low", Tab::Status, true, LIGHT, (WIDTH, 860.0), 1.0, |m, _| { m.feeds[1] = None; let f = m.feeds[0].as_mut().unwrap(); f.fps = 30.0; f.shown = 30.0; f.pace = 33.3; f.hist.iter_mut().enumerate().for_each(|(i, h)| { if i > 25 { (h.got, h.shown) = (30.0, 30.0); } if i == 12 { h.lost = 4.0; h.shown = 54.0; } }); }, &[]);
     deck(gpu, dir, "deck-popup", Tab::Video, true, LIGHT, (WIDTH, 700.0), 1.0, full, &[&|i| { at(292.0, 26.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &at(250.0, 90.0)]);
-    deck(gpu, dir, "deck-find", Tab::Video, true, LIGHT, (WIDTH, 700.0), 1.0, full, &[&|i| { at(250.0, 68.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &|i| i.text = "音".into()]);
+    deck(gpu, dir, "deck-find", Tab::Video, true, LIGHT, (WIDTH, 700.0), 1.0, full, &[&|i| { at(140.0, 26.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &|i| i.text = "音".into()]);
     deck(gpu, dir, "deck-keys", Tab::Sound, true, LIGHT, (WIDTH, 660.0), 1.0, full, &[&|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }; 13], &|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }]]);
 }
 

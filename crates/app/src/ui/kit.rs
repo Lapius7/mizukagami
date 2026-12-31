@@ -128,6 +128,7 @@ pub mod glyph {
     pub const REPLAY: u16 = 0xE81C;
     pub const FLIP: u16 = 0xE7C5;
     pub const VIDEO: u16 = 0xE8EA;
+    pub const FRAME: u16 = 0xE799;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -848,6 +849,28 @@ impl Ui {
         self.focus_ring(k, r, 8.0);
         self.tip(k, r, tip, false);
         hit
+    }
+
+    /// 並べた札の、選択の印。選び直すと、元の札から滑って移る。札の面を先に描き、中の絵はこの後に描く。
+    pub fn marker(&mut self, key: impl Hash, cells: &[Rect], sel: Option<usize>, edge: bool) {
+        let k = id(key);
+        let (kx, ka) = (id((k, "x")), id((k, "a")));
+        let shown = self.anims.get(&ka).map_or(0.0, |a| a.v.now);
+        if let Some(i) = sel.filter(|_| shown <= 0.01) {
+            self.preset(kx, i as f32);
+        }
+        let to = sel.map_or_else(|| self.anims.get(&kx).map_or(0.0, |a| a.v.now), |i| i as f32);
+        let x = self.go(kx, to, motion::SELECT);
+        let a = self.go(ka, sel.is_some() as u8 as f32, motion::TINT);
+        let Some(last) = cells.len().checked_sub(1).filter(|_| a > 0.0) else { return };
+        let i = (x.max(0.0) as usize).min(last.saturating_sub(1));
+        let (p, q, f) = (cells[i], cells[(i + 1).min(last)], x - i as f32);
+        let mix = |a: f32, b: f32| a + (b - a) * f;
+        let r = Rect::new(mix(p.x, q.x), mix(p.y, q.y), mix(p.w, q.w), mix(p.h, q.h));
+        self.p.fill(r, ROUND, self.t.tint.a(a));
+        if edge {
+            self.p.stroke(r.inset(0.75), ROUND, self.t.accent.a(a), 1.5);
+        }
     }
 
     /// 0〜1 のつまみ。変わったときだけ値を返す。

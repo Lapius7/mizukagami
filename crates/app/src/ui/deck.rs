@@ -12,7 +12,9 @@ use receiver_core::settings::*;
 use std::collections::HashMap;
 
 pub const WIDTH: f32 = 348.0;
-const HEAD: f32 = 96.0;
+const HEAD: f32 = 108.0;
+/// 面が入れ替わるとき、進む向きから寄る長さ。
+const STEP: f32 = 26.0;
 pub const TABS: [Tab; 6] = [Tab::Video, Tab::Layout, Tab::Profiles, Tab::Sound, Tab::Capture, Tab::Status];
 
 /// 必要になった、映像の小さな絵。(端末、切り抜く前か、幅、高さ)
@@ -38,6 +40,28 @@ pub struct Deck {
     body: std::ops::Range<usize>,
     /// 縮図の上でつかんだ所。
     hold: (f32, f32),
+    /// 見せている面と、進んできた向き。
+    turn: (u32, f32),
+    /// 開け閉めしている欄。
+    fold: Option<Fold>,
+    /// 欄の中身の高さ。前に描いたときの値。
+    tall: HashMap<&'static str, f32>,
+}
+
+/// 欄の重み。
+#[derive(Clone, Copy, PartialEq)]
+enum Rank {
+    /// よく使う。初めから開き、見出しを太くする。
+    Main,
+    /// たまに使う。細い行に畳み、いまの値を添える。
+    Side,
+}
+
+struct Fold {
+    key: &'static str,
+    top: f32,
+    a: f32,
+    blocked: Option<Rect>,
 }
 
 pub fn tab_name(t: Tab, w: Words) -> &'static str {
@@ -193,6 +217,8 @@ struct List {
     /// 探しているときの見出し。最初に見つかった項目の上に置く。
     under: Option<String>,
     caps: Vec<(f32, String)>,
+    /// すぐ上が、畳める細い行か。
+    side: bool,
 }
 
 impl List {
@@ -249,7 +275,7 @@ fn split(r: Rect, n: usize, gap: f32) -> impl Fn(usize) -> Rect {
 
 impl Deck {
     pub fn new() -> Deck {
-        Deck { who: 0, find: None, query: String::new(), open: HashMap::new(), scroll: HashMap::new(), max: 0.0, name: None, rename: None, hex: None, frame: Default::default(), want: vec![], grab: None, wipe: false, body: 0..0, hold: (0.0, 0.0) }
+        Deck { who: 0, find: None, query: String::new(), open: HashMap::new(), scroll: HashMap::new(), max: 0.0, name: None, rename: None, hex: None, frame: Default::default(), want: vec![], grab: None, wipe: false, body: 0..0, hold: (0.0, 0.0), turn: (0, 0.0), fold: None, tall: HashMap::new() }
     }
 
     /// 音の目盛りなど、動き続けるものを見せているか。
@@ -305,8 +331,20 @@ impl Deck {
         ui.p.push_clip(area);
         scroll = scroll.clamp(0.0, self.max);
         let off = ui.go(id(("deck-scroll", key)), scroll, motion::SCROLL);
-        let mut l = List { x, y: top + 4.0 - (off * ui.p.scale).round() / ui.p.scale, w: inner, find: self.query.to_lowercase(), hits: 0, under: None, caps: vec![] };
+        let mut l = List { x, y: top + 4.0 - (off * ui.p.scale).round() / ui.p.scale, w: inner, find: self.query.to_lowercase(), hits: 0, under: None, caps: vec![], side: false };
         let from = l.y;
+        // 選んだ面が右にあれば右から、左にあれば左から寄る
+        if self.turn.0 != key {
+            let at = |k: u32| TABS.iter().position(|t| *t as u32 == k).unwrap_or(TABS.len());
+            self.turn = (key, if at(key) > at(self.turn.0) { STEP } else { -STEP });
+            ui.preset(id("deck-turn"), 0.0);
+            // 0 から始めると、入れ替わる 1 枚だけ何もない面が光って見える
+            ui.preset(id("deck-veil"), 0.4);
+        }
+        let veil = ui.go(id("deck-veil"), 1.0, motion::ENTER);
+        let near = ui.go(id("deck-turn"), 1.0, motion::TURN);
+        ui.p.push_shift((1.0 - near) * self.turn.1, 0.0);
+        ui.p.push_fade(veil);
         if l.finding() {
             for t in TABS {
                 l.under = Some(tab_name(t, w).into());
@@ -324,6 +362,8 @@ impl Deck {
         }
         self.body = first..ui.placed();
         let height = l.y - from + 24.0;
+        ui.p.pop_fade(veil);
+        ui.p.pop_pose();
         ui.p.pop_clip();
         ui.blocked = None;
         ui.wheel = true;
@@ -348,28 +388,24 @@ impl Deck {
         }
     }
 
+    /// 上の段に探す欄とパネルの操作、下の段に面の名前を並べる。
     fn head(&mut self, ui: &mut Ui, m: &Model, s: &mut Settings, r: Rect, x: f32, inner: f32, cmds: &mut Vec<Cmd>) {
         let (w, t) = (m.w, ui.t);
-        let k = id("deck-tabs");
-        let step = ((inner - 66.0) / TABS.len() as f32).min(38.0);
-        for (i, tab) in TABS.iter().enumerate() {
-            let q = Rect::new(x - 6.0 + step * i as f32, r.y + 8.0, step - 2.0, 36.0);
-            let on = s.tab == *tab && self.query.is_empty();
-            if ui.icon_sized(("deck-tab", i), q, tab_icon(*tab), 16.0, tab_name(*tab, w), on) {
-                s.tab = *tab;
-                self.query.clear();
-                self.find = None;
-            }
-            if *tab == Tab::Layout {
-                arrange_icon(&ui.p, ArrangeKey::Wipe, Rect::new(q.x + q.w / 2.0 - 10.0, q.y + 11.0, 20.0, 14.0), if on { t.accent } else { t.ink });
-            }
-            let on = ui.go(id((k, i)), on as u8 as f32, motion::TINT);
-            ui.p.fill(Rect::new(q.x + q.w / 2.0 - 8.0 * on, q.bottom() - 1.0, 16.0 * on, 2.0), 1.0, t.accent.a(on));
-        }
         let end = x + inner + 6.0;
-        if ui.icon_sized("deck-close", Rect::new(end - 36.0, r.y + 8.0, 36.0, 36.0), glyph::CLOSE, 11.0, &(w.t("閉じる", "Close").to_string() + &hint(m, Action::Deck)), false) {
-            cmds.push(Cmd::Deck(false));
+        let q = Rect::new(x, r.y + 10.0, inner - 72.0, 32.0);
+        let fk = id("deck-find");
+        let mut e = self.find.take().unwrap_or_default();
+        if ui.focus == fk && ui.key(VK_ESCAPE) {
+            e = Edit::default();
+            ui.focus = 0;
         }
+        ui.field("deck-find", q, &mut e);
+        self.query = e.string().trim().to_string();
+        if e.string().is_empty() && ui.focus != fk {
+            ui.p.icon(Rect::new(q.x + 10.0, q.y, 16.0, q.h), glyph::SEARCH, 12.0, t.soft);
+            ui.p.text(Rect::new(q.x + 34.0, q.y, q.w - 38.0, q.h), w.t("項目を探す", "Find a control"), Font::new(12.5), t.soft);
+        }
+        self.find = Some(e);
         let mut list: Vec<(String, u8)> = vec![];
         for (d, n, i) in [(Dock::Right, w.t("右に置く", "Dock right"), 0), (Dock::Left, w.t("左に置く", "Dock left"), 1), (Dock::Float, w.t("切り離して別の窓にする", "Open in its own window"), 2)] {
             if s.dock != d {
@@ -389,57 +425,126 @@ impl Deck {
                 4 => {
                     s.tab = Tab::Bar;
                     self.query.clear();
+                    self.find = None;
                 }
                 _ => cmds.push(Cmd::Do(Action::Settings)),
             }
         }
-        // 見出しと、項目を探す欄
-        let title = if self.query.is_empty() { tab_name(s.tab, w) } else { w.t("見つかった項目", "Results") };
-        ui.p.text(Rect::new(x, r.y + 50.0, inner * 0.5, 36.0), title, Font::new(17.0).weight(600), t.ink);
-        let q = Rect::new(x + inner * 0.5, r.y + 53.0, inner * 0.5, 30.0);
-        let fk = id("deck-find");
-        let mut e = self.find.take().unwrap_or_default();
-        if ui.focus == fk && ui.key(VK_ESCAPE) {
-            e = Edit::default();
-            ui.focus = 0;
+        if ui.icon_sized("deck-close", Rect::new(end - 36.0, r.y + 8.0, 36.0, 36.0), glyph::CLOSE, 11.0, &(w.t("閉じる", "Close").to_string() + &hint(m, Action::Deck)), false) {
+            cmds.push(Cmd::Deck(false));
         }
-        ui.field("deck-find", q, &mut e);
-        self.query = e.string().trim().to_string();
-        if e.string().is_empty() && ui.focus != fk {
-            ui.p.icon(Rect::new(q.x + 8.0, q.y, 16.0, q.h), glyph::SEARCH, 12.0, t.soft);
-            ui.p.text(Rect::new(q.x + 30.0, q.y, q.w - 34.0, q.h), w.t("項目を探す", "Find"), Font::new(12.5), t.soft);
+        // 幅は名前の長さに合わせる
+        let f = Font::new(11.0).weight(500).center();
+        let wide = TABS.map(|t| ui.p.measure(tab_name(t, w), f.weight(600), 200.0).0);
+        let pad = (inner + 12.0 - wide.iter().sum::<f32>()) / TABS.len() as f32;
+        let mut at = x - 6.0;
+        let cells = wide.map(|n| {
+            let q = Rect::new(at, r.y + 50.0, n + pad, 50.0);
+            at += n + pad;
+            q.inset(1.0)
+        });
+        let now = TABS.iter().position(|t| *t == s.tab).filter(|_| self.query.is_empty());
+        ui.marker("deck-tab-mark", &cells, now, false);
+        for (i, tab) in TABS.iter().enumerate() {
+            let q = cells[i];
+            let k = id(("deck-tab", i));
+            let (over, down, hit) = ui.press(k, q);
+            if hit {
+                s.tab = *tab;
+                self.query.clear();
+                self.find = None;
+            }
+            let h = ui.go(id((k, "h")), (over && now != Some(i)) as u8 as f32, motion::HOVER);
+            ui.p.fill(q, ROUND, t.hover.a(0.7 * h));
+            let on = ui.go(id((k, "o")), (now == Some(i)) as u8 as f32, motion::TINT);
+            let c = t.soft.mix(t.ink, h).mix(t.accent, on);
+            let sq = ui.squeeze(k, q, down);
+            let i = Rect::new(q.x, q.y + 6.0, q.w, 20.0);
+            if *tab == Tab::Layout {
+                arrange_icon(&ui.p, ArrangeKey::Wipe, Rect::new(i.x + i.w / 2.0 - 10.0, i.y + 3.0, 20.0, 14.0), c);
+            } else {
+                ui.p.icon(i, tab_icon(*tab), 17.0, c);
+            }
+            ui.p.text(Rect::new(q.x - 4.0, q.y + 28.0, q.w + 8.0, 16.0), tab_name(*tab, w), if on > 0.5 { f.weight(600) } else { f }, c);
+            ui.release(sq);
+            ui.focus_ring(k, q.inset(2.0), ROUND - 2.0);
         }
-        self.find = Some(e);
     }
 
-    /// 開け閉めできる見出し。(開いているか, 初期値に戻すを押したか)
-    fn section(&mut self, ui: &mut Ui, l: &mut List, w: Words, key: &'static str, title: &str, changed: bool, first: bool) -> (bool, bool) {
+    /// 開け閉めできる見出し。`now` は、畳んだ行に添えるいまの値。(中身を描くか, 初期値に戻すを押したか)
+    /// 中身を描いたら `shut` で閉じる。
+    #[allow(clippy::too_many_arguments)]
+    fn section(&mut self, ui: &mut Ui, l: &mut List, w: Words, key: &'static str, title: &str, now: &str, changed: bool, rank: Rank) -> (bool, bool) {
         if l.finding() {
             return (true, false);
         }
-        let open = self.open.get(key).or(self.open.get("*")).copied().unwrap_or(first);
-        let r = Rect::new(l.x, l.y + 6.0, l.w, 34.0);
+        let t = ui.t;
+        let open = self.open.get(key).or(self.open.get("*")).copied().unwrap_or(rank == Rank::Main);
+        let side = rank == Rank::Side;
+        if side {
+            l.y += if l.side { 0.0 } else { 14.0 };
+            ui.p.line((l.x, l.y + 0.5), (l.x + l.w, l.y + 0.5), t.line, 1.0);
+            l.y += 1.0;
+        } else {
+            l.y += 12.0;
+        }
+        l.side = side;
+        let r = Rect::new(l.x, l.y, l.w, if side { 40.0 } else { 36.0 });
         let k = id(("section", key));
-        let bar = Rect::new(r.x - 6.0, r.y, r.w + 12.0 - if changed { 40.0 } else { 0.0 }, r.h);
-        let (over, down, hit) = ui.press(k, bar);
-        let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, motion::HOVER);
-        ui.p.fill(bar, 6.0, ui.t.hover.a(0.6 * h));
+        let bar = Rect::new(r.x - 8.0, r.y + 2.0, r.w + 16.0, r.h - 4.0);
+        let back_at = Rect::new(r.right() - 48.0, r.y + (r.h - 30.0) / 2.0, 30.0, 30.0);
+        // 戻すボタンを出しているときは、そこを見出しの押せる範囲から外す
+        let (mut over, down, mut hit) = ui.press(k, bar);
+        if changed && ui.over(&back_at) {
+            (over, hit) = (false, false);
+        }
+        let h = ui.go(id((k, "h")), over as u8 as f32 + (over && down) as u8 as f32 * 0.5, motion::HOVER);
+        ui.p.fill(bar, ROUND, t.hover.a(0.6 * h));
         let a = ui.go(id((k, "a")), open as u8 as f32, motion::TURN);
-        let (cx, cy) = (r.x + 5.0, r.y + r.h / 2.0);
+        let (cx, cy) = (r.right() - 7.0, r.y + r.h / 2.0);
         let (sn, cs) = (a * std::f32::consts::FRAC_PI_2).sin_cos();
         let turn = |x: f32, y: f32| (cx + x * cs - y * sn, cy + x * sn + y * cs);
-        ui.p.path(&[turn(-2.0, -4.0), turn(2.0, 0.0), turn(-2.0, 4.0)], false, None, Some((ui.t.soft, 1.6)));
-        ui.p.text(Rect::new(r.x + 18.0, r.y, r.w - 60.0, r.h), title, Font::new(13.0).weight(600), ui.t.ink);
-        ui.focus_ring(k, bar, 6.0);
+        ui.p.path(&[turn(-2.0, -4.0), turn(2.0, 0.0), turn(-2.0, 4.0)], false, None, Some((t.soft.mix(t.ink, h), 1.6)));
+        let f = if side { Font::new(13.0).weight(500) } else { Font::new(14.0).weight(600) };
+        ui.p.text(Rect::new(r.x, r.y, r.w - 60.0, r.h), title, f, t.ink);
+        if side && !now.is_empty() && a < 1.0 {
+            let tw = ui.p.measure(title, f, r.w).0 + 16.0;
+            let right = if changed { 52.0 } else { 22.0 };
+            ui.p.text(Rect::new(r.x + tw, r.y, r.w - tw - right, r.h), now, Font::new(12.5).right().tabular(), if changed { t.accent } else { t.soft }.a(1.0 - a));
+        }
+        ui.focus_ring(k, bar, ROUND);
         let mut back = false;
         if changed {
-            back = ui.icon_sized((k, "reset"), Rect::new(r.right() - 28.0, r.y + 1.0, 32.0, 32.0), glyph::RESET, 13.0, w.t("初期値に戻す", "Reset"), false);
+            back = ui.icon_sized((k, "reset"), back_at, glyph::RESET, 13.0, w.t("初期値に戻す", "Reset"), false);
         }
         if hit {
             self.open.insert(key, !open);
         }
-        l.y += 44.0;
-        (open, back)
+        l.y += r.h;
+        let show = open || a > 0.0;
+        if show {
+            self.fold = Some(Fold { key, top: l.y, a, blocked: ui.blocked });
+            if a < 1.0 {
+                let tall = self.tall.get(key).copied().unwrap_or(200.0);
+                ui.p.push_clip(Rect::new(l.x - 16.0, l.y, l.w + 32.0, (tall * a).max(0.0)));
+                // 動いている間は、下の行に重なっている部品を押させない
+                ui.blocked = Some(Rect::new(-1e5, -1e5, 2e5, 2e5));
+            }
+        }
+        (show, back)
+    }
+
+    /// `section` で始めた中身の終わり。
+    fn shut(&mut self, ui: &mut Ui, l: &mut List) {
+        let Some(f) = self.fold.take() else { return };
+        l.y += 4.0;
+        let tall = l.y - f.top;
+        self.tall.insert(f.key, tall);
+        if f.a < 1.0 {
+            ui.p.pop_clip();
+            ui.blocked = f.blocked;
+            l.y = f.top + tall * f.a;
+        }
     }
 
     fn tab(&mut self, t: Tab, ui: &mut Ui, m: &Model, s: &mut Settings, l: &mut List, cmds: &mut Vec<Cmd>) {
@@ -548,7 +653,6 @@ impl Deck {
             ("turn", w.t("90° 回す", "Rotate 90°"), glyph::ROTATE, false, true),
             ("flip", w.t("左右反転", "Flip"), glyph::FLIP, v.mirror, true),
             ("cam", w.t("カメラの操作部を隠す", "Hide camera controls"), glyph::CAMERA, f.camera, true),
-            ("off", w.t("切断", "Disconnect"), glyph::PLUG, false, true),
         ];
         if l.finding() {
             for (k, n, g, on, live) in quick.iter().filter(|q| q.4) {
@@ -559,15 +663,27 @@ impl Deck {
                 }
             }
         } else {
+            // 1 枚の板に並べて、映像への操作のまとまりだと分かるようにする
             let n = quick.iter().filter(|q| q.4).count();
-            let cell = split(Rect::new(l.x, l.y, l.w, 54.0), n, 6.0);
+            let board = Rect::new(l.x, l.y, l.w, 56.0);
+            ui.p.fill(board, ROUND + 3.0, ui.t.control.a(0.7));
+            let cell = split(board.inset(3.0), n, 2.0);
             for (j, (k, n, g, on, _)) in quick.iter().filter(|q| q.4).enumerate() {
                 let r = cell(j);
-                if ui.tile(("quick", k), r, *on, n) {
+                let id = id(("quick", k));
+                let (over, down, hit) = ui.press(id, r);
+                if hit {
                     self.quick(k, i, v, &mut nv, &mut first, cmds);
                 }
-                let c = if *on { ui.t.accent } else if *k == "off" { ui.t.danger } else { ui.t.ink };
-                let q = Rect::new(r.x, r.y + 6.0, r.w, 26.0);
+                let o = ui.go(super::kit::id((id, "o")), *on as u8 as f32, motion::TINT);
+                let h = ui.go(super::kit::id((id, "h")), over as u8 as f32, motion::HOVER);
+                ui.p.fill(r, ROUND, ui.t.hover.a(h * (1.0 - o)).mix(ui.t.tint, o));
+                if o > 0.0 {
+                    ui.p.stroke(r.inset(0.75), ROUND, ui.t.accent.a(o), 1.5);
+                }
+                let c = ui.t.ink.mix(ui.t.accent, o);
+                let sq = ui.squeeze(id, r, down);
+                let q = Rect::new(r.x, r.y + 6.0, r.w, 22.0);
                 if *k == "flip" {
                     flip_icon(&ui.p, q, c);
                 } else {
@@ -579,21 +695,23 @@ impl Deck {
                     "hide" => w.t("隠す", "Hide"),
                     "turn" => w.t("回転", "Rotate"),
                     "flip" => w.t("反転", "Flip"),
-                    "cam" => w.t("カメラ", "Camera"),
-                    _ => w.t("切断", "End"),
+                    _ => w.t("カメラ", "Camera"),
                 };
-                ui.p.text(Rect::new(r.x - 2.0, r.y + 32.0, r.w + 4.0, 16.0), short, Font::new(10.5).center(), if *k == "off" { ui.t.danger } else { c.a(0.86) });
+                ui.p.text(Rect::new(r.x - 2.0, r.y + 30.0, r.w + 4.0, 16.0), short, Font::new(11.0).weight(500).center(), c);
+                ui.release(sq);
+                ui.focus_ring(id, r, ROUND);
+                ui.tip(id, r, n, false);
             }
             l.y += 62.0;
         }
 
         let whole = v.crop == [0.0; 4] && v.zoom == 1.0;
-        let (open, back) = self.section(ui, l, w, "crop", w.t("切り抜き", "Crop"), v.crop != [0.0; 4], true);
+        let (open, back) = self.section(ui, l, w, "crop", w.t("切り抜き", "Crop"), "", v.crop != [0.0; 4], Rank::Main);
         if back {
             (nv.crop, first) = ([0.0; 4], true);
         }
-        if open && f.size.0 > 0 {
-            if let Some(r) = l.block(w.t("切り抜き トリミング", "crop trim"), (l.w * 0.72).min(270.0)) {
+        if open {
+            if let Some(r) = (f.size.0 > 0).then(|| l.block(w.t("切り抜き トリミング", "crop trim"), (l.w * 0.72).min(270.0))).flatten() {
                 let (fw, fh) = View { turns: v.turns, ..View::default() }.size(f.size.0 as f32, f.size.1 as f32);
                 ui.p.fill(r, 8.0, ui.t.control);
                 let pic = fit(r.inset(14.0), fw, fh);
@@ -618,14 +736,32 @@ impl Deck {
                 if ui.button("whole", b(1), w.t("全体", "Show all"), if whole { Look::Off } else { Look::Plain }) && !whole {
                     (nv, first) = (View { crop: [0.0; 4], zoom: 1.0, center: (0.5, 0.5), ..nv }, true);
                 }
-                l.y += 44.0;
+                l.y += 38.0;
             }
+            self.shut(ui, l);
         }
         if ui.input.keys.iter().any(|k| *k == Press { code: b'Z' as u16, mods: 1 }) && m.undo {
             cmds.push(Cmd::Undo(i));
         }
 
-        let (open, back) = self.section(ui, l, w, "zoom", w.t("拡大と位置", "Zoom and position"), v.zoom != 1.0, false);
+        let d = s.device_mut(&f.dev);
+        let (open, back) = self.section(ui, l, w, "tone", w.t("色", "Color"), "", d.tone != [0.0; 5], Rank::Main);
+        if back {
+            d.tone = [0.0; 5];
+        }
+        if open {
+            let names = [w.t("明るさ", "Brightness"), w.t("コントラスト", "Contrast"), w.t("彩度", "Saturation"), w.t("色温度", "Warmth"), w.t("鮮鋭さ", "Sharpness")];
+            for (j, n) in names.iter().enumerate() {
+                if let Some(r) = l.row(n) {
+                    if let Some(x) = ui.dial(("tone", j), r, n, d.tone[j], Range::percent(if j == 4 { 0.0 } else { -1.0 }, 1.0, 0.0)) {
+                        d.tone[j] = x;
+                    }
+                }
+            }
+            self.shut(ui, l);
+        }
+
+        let (open, back) = self.section(ui, l, w, "zoom", w.t("拡大と位置", "Zoom and position"), &format!("{:.0}%", v.zoom * 100.0), v.zoom != 1.0, Rank::Side);
         if back {
             (nv.zoom, nv.center, first) = (1.0, (0.5, 0.5), true);
         }
@@ -649,26 +785,11 @@ impl Deck {
             } else {
                 l.note(ui, w.t("拡大すると、見せる位置を選べます", "Zoom in to choose the position"));
             }
-        }
-
-        let d = s.device_mut(&f.dev);
-        let (open, back) = self.section(ui, l, w, "tone", w.t("色", "Color"), d.tone != [0.0; 5], true);
-        if back {
-            d.tone = [0.0; 5];
-        }
-        if open {
-            let names = [w.t("明るさ", "Brightness"), w.t("コントラスト", "Contrast"), w.t("彩度", "Saturation"), w.t("色温度", "Warmth"), w.t("鮮鋭さ", "Sharpness")];
-            for (j, n) in names.iter().enumerate() {
-                if let Some(r) = l.row(n) {
-                    if let Some(x) = ui.dial(("tone", j), r, n, d.tone[j], Range::percent(if j == 4 { 0.0 } else { -1.0 }, 1.0, 0.0)) {
-                        d.tone[j] = x;
-                    }
-                }
-            }
+            self.shut(ui, l);
         }
 
         let st = &mut s.styles[i];
-        let (open, back) = self.section(ui, l, w, "style", if m.two() { if i == 0 { w.t("縁取り(主画面)", "Frame (main)") } else { w.t("縁取り(副画面)", "Frame (small)") } } else { w.t("縁取り", "Frame") }, *st != Style::default(), false);
+        let (open, back) = self.section(ui, l, w, "style", if m.two() { if i == 0 { w.t("縁取り(主画面)", "Frame (main)") } else { w.t("縁取り(副画面)", "Frame (small)") } } else { w.t("縁取り", "Frame") }, if *st == Style::default() { w.t("なし", "None") } else { w.t("あり", "On") }, *st != Style::default(), Rank::Side);
         if back {
             *st = Style::default();
         }
@@ -703,14 +824,23 @@ impl Deck {
                     st.alpha = x;
                 }
             }
+            self.shut(ui, l);
         }
 
         // 音は「音」の面と同じものを置く。探しているときは、2 度出さない
         if !l.finding() {
-            let (open, _) = self.section(ui, l, w, "sound", w.t("この端末の音", "Sound from this device"), false, false);
+            let now = if f.muted { w.t("消音", "Muted").to_string() } else { format!("{:.0}%", s.device(&f.dev).volume * 100.0) };
+            let (open, _) = self.section(ui, l, w, "sound", w.t("この端末の音", "Sound from this device"), &now, false, Rank::Side);
             if open {
                 self.voice(ui, m, s, l, i, cmds);
                 self.fine(ui, m, s, l, i);
+                self.shut(ui, l);
+            }
+        }
+        l.gap(16.0);
+        if let Some(r) = l.block(w.t("切断", "Disconnect"), 36.0) {
+            if ui.icon_label("deck-off", r, glyph::PLUG, w.t("この端末を切断", "Disconnect this device"), Look::Danger) {
+                cmds.push(Cmd::Disconnect(i));
             }
         }
         if nv != v {
@@ -730,8 +860,7 @@ impl Deck {
             "hide" => cmds.push(Cmd::Do(Action::HideWipe)),
             "turn" => (*nv, *first) = (v.turned(), true),
             "flip" => (*nv, *first) = (v.flipped(), true),
-            "cam" => cmds.push(Cmd::Camera(i)),
-            _ => cmds.push(Cmd::Disconnect(i)),
+            _ => cmds.push(Cmd::Camera(i)),
         }
     }
 
@@ -790,7 +919,7 @@ impl Deck {
             let Some(f) = &m.feeds[i] else { continue };
             l.under = Some(format!("{}  {}", tab_name(Tab::Sound, w), f.name));
             if !l.finding() {
-                ui.p.text(Rect::new(l.x, l.y + 4.0, l.w - 80.0, 26.0), &f.name, Font::new(13.0).weight(600), ui.t.ink);
+                ui.p.text(Rect::new(l.x, l.y + 4.0, l.w - 80.0, 26.0), &f.name, Font::new(14.0).weight(600), ui.t.ink);
                 let t = if f.quiet { w.t("音が届いていません", "No sound arriving").to_string() } else if f.audio_ms > 0 { format!("{} ms", f.audio_ms) } else { String::new() };
                 ui.p.text(Rect::new(l.x + 100.0, l.y + 4.0, l.w - 100.0, 26.0), &t, Font::new(12.0).right().tabular(), if f.quiet { ui.t.danger } else { ui.t.soft });
                 l.y += 32.0;
@@ -798,7 +927,7 @@ impl Deck {
             self.voice(ui, m, s, l, i, cmds);
             let key = ["fine0", "fine1"][i];
             let d = s.device(&f.dev);
-            let (open, back) = self.section(ui, l, w, key, w.t("バランスとずれ", "Balance and timing"), d.balance != 0.0 || d.lag_ms != 0 || d.delay_ms != 0, false);
+            let (open, back) = self.section(ui, l, w, key, w.t("バランスとずれ", "Balance and timing"), if d.balance != 0.0 || d.lag_ms != 0 || d.delay_ms != 0 { w.t("変更あり", "Changed") } else { w.t("標準", "Default") }, d.balance != 0.0 || d.lag_ms != 0 || d.delay_ms != 0, Rank::Side);
             if back {
                 let d = s.device_mut(&f.dev);
                 (d.balance, d.lag_ms, d.delay_ms) = (0.0, 0, 0);
@@ -806,8 +935,10 @@ impl Deck {
             if open {
                 self.fine(ui, m, s, l, i);
                 l.note(ui, w.t("音のずれは、右へ動かすと音が遅れ、左へ動かすと映像が遅れます。遅延は、映像と音の両方を遅らせます", "Audio offset: right delays the sound, left delays the picture. Delay holds back both"));
+                self.shut(ui, l);
             }
-            l.gap(6.0);
+            l.side = false;
+            l.gap(14.0);
         }
         l.under = Some(tab_name(Tab::Sound, w).into());
         if m.feeds.iter().all(|f| f.is_none()) {
@@ -851,19 +982,29 @@ impl Deck {
         let size = |i: usize| m.feeds[i].as_ref().filter(|f| f.size.0 > 0).map(|f| f.view.size(f.size.0 as f32, f.size.1 as f32));
         let (a, b) = (size(0).unwrap_or((16.0, 9.0)), size(1).unwrap_or((9.0, 16.0)));
         // 並べ方を、実際の形で見せる
-        if let Some(r) = l.block(&format!("{} {}", w.t("並べ方", "layout"), ArrangeKey::ALL.iter().map(|a| arrange_name(*a, w)).collect::<Vec<_>>().join(" ")), 84.0) {
-            let cell = split(Rect::new(r.x, r.y + 4.0, r.w, 72.0), 4, 6.0);
+        if let Some(r) = l.block(&format!("{} {}", w.t("並べ方", "layout"), ArrangeKey::ALL.iter().map(|a| arrange_name(*a, w)).collect::<Vec<_>>().join(" ")), 92.0) {
+            let cell = split(Rect::new(r.x, r.y + 4.0, r.w, 84.0), 4, 6.0);
+            let cells: [Rect; 4] = std::array::from_fn(&cell);
             for (i, k) in ArrangeKey::ALL.iter().enumerate() {
-                let q = cell(i);
-                let on = s.arrange == *k;
-                if ui.tile(("deck-arr", i), q, on, arrange_name(*k, w)) {
+                if ui.tile(("deck-arr", i), cells[i], false, arrange_name(*k, w)) {
                     cmds.push(Cmd::Arrange(*k));
                 }
-                mini(ui, Rect::new(q.x + 8.0, q.y + 10.0, q.w - 16.0, q.h - 20.0), *k, Some(a), Some(b), &s.wipe, on, if *k == ArrangeKey::Stack { Some(1.0) } else { None });
+            }
+            ui.marker("deck-arr-mark", &cells, ArrangeKey::ALL.iter().position(|k| *k == s.arrange), true);
+            for (k, q) in ArrangeKey::ALL.iter().zip(cells) {
+                let on = s.arrange == *k;
+                mini(ui, Rect::new(q.x + 8.0, q.y + 9.0, q.w - 16.0, 46.0), *k, Some(a), Some(b), &s.wipe, on, if *k == ArrangeKey::Stack { Some(1.0) } else { None });
+                let n = match k {
+                    ArrangeKey::Single => w.t("1台", "One"),
+                    ArrangeKey::Wipe => w.t("重ねる", "Overlay"),
+                    ArrangeKey::Side => w.t("左右", "Side"),
+                    ArrangeKey::Stack => w.t("上下", "Stack"),
+                };
+                ui.p.text(Rect::new(q.x, q.y + 60.0, q.w, 18.0), n, Font::new(11.5).weight(if on { 600 } else { 500 }).center(), if on { ui.t.accent } else { ui.t.ink });
             }
         }
         if s.arrange == ArrangeKey::Wipe {
-            let (open, back) = self.section(ui, l, w, "wipe", w.t("重ねる位置と大きさ", "Small screen position"), s.wipe != Wipe { hidden: s.wipe.hidden, ..Wipe::default() }, true);
+            let (open, back) = self.section(ui, l, w, "wipe", w.t("重ねる位置と大きさ", "Small screen position"), "", s.wipe != Wipe { hidden: s.wipe.hidden, ..Wipe::default() }, Rank::Main);
             if back {
                 s.wipe = Wipe::default();
             }
@@ -877,15 +1018,19 @@ impl Deck {
                     // 見本
                     let cell = split(Rect::new(r.x, l.y, r.w, 44.0), 6, 6.0);
                     let set = [(1.0, 1.0, 0.24), (0.0, 1.0, 0.24), (1.0, 0.0, 0.24), (1.0, 1.0, 0.42), (0.0, 0.5, 0.42), (0.5, 1.0, 0.34)];
-                    for (i, (x, y, z)) in set.into_iter().enumerate() {
-                        let q = cell(i);
-                        let p = Wipe { x, y, size: z, hidden: false };
-                        let on = Wipe { hidden: false, ..s.wipe } == p;
-                        if ui.tile(("deck-preset", i), q, on, "") {
-                            s.wipe = Wipe { hidden: s.wipe.hidden, ..p };
+                    let set = set.map(|(x, y, size)| Wipe { x, y, size, hidden: false });
+                    let cells: [Rect; 6] = std::array::from_fn(&cell);
+                    for (i, p) in set.iter().enumerate() {
+                        if ui.tile(("deck-preset", i), cells[i], false, "") {
+                            s.wipe = Wipe { hidden: s.wipe.hidden, ..*p };
                             cmds.push(Cmd::ShowSub);
                         }
-                        mini(ui, q.inset(7.0), ArrangeKey::Wipe, Some(a), Some(b), &p, on, None);
+                    }
+                    let now = set.iter().position(|p| Wipe { hidden: false, ..s.wipe } == *p);
+                    ui.marker("deck-preset-mark", &cells, now, true);
+                    for (i, p) in set.iter().enumerate() {
+                        let (q, on) = (cells[i], now == Some(i));
+                        mini(ui, q.inset(7.0), ArrangeKey::Wipe, Some(a), Some(b), p, on, None);
                     }
                     l.y += 52.0;
                 }
@@ -904,19 +1049,23 @@ impl Deck {
                         s.wipe.y = x;
                     }
                 }
+                self.shut(ui, l);
             }
         }
 
-        let (open, _) = self.section(ui, l, w, "shape", w.t("窓の形", "Window shape"), false, true);
+        let (open, _) = self.section(ui, l, w, "shape", w.t("窓の形", "Window shape"), "", false, Rank::Main);
         if open {
             if let Some(r) = l.block(w.t("窓の形 比率 縦横比", "window shape aspect ratio"), 64.0) {
                 let cell = split(Rect::new(r.x, r.y, r.w, 56.0), 6, 6.0);
+                let cells: [Rect; 6] = std::array::from_fn(&cell);
                 for (i, k) in Shape::ALL.iter().enumerate() {
-                    let q = cell(i);
-                    let on = s.shape == *k;
-                    if ui.tile(("deck-shape", i), q, on, shape_name(*k, w)) {
+                    if ui.tile(("deck-shape", i), cells[i], false, shape_name(*k, w)) {
                         s.shape = *k;
                     }
+                }
+                ui.marker("deck-shape-mark", &cells, Shape::ALL.iter().position(|k| *k == s.shape), true);
+                for (k, q) in Shape::ALL.iter().zip(cells) {
+                    let on = s.shape == *k;
                     let c = if on { ui.t.accent } else { ui.t.ink };
                     let (rw, rh) = match k {
                         Shape::Tall => (9.0, 16.0),
@@ -935,12 +1084,32 @@ impl Deck {
                         Shape::Fit => w.t("映像", "Video"),
                         _ => shape_name(*k, w),
                     };
-                    ui.p.text(Rect::new(q.x, q.y + 32.0, q.w, 18.0), n, Font::new(11.0).center(), if on { ui.t.accent } else { ui.t.soft });
+                    ui.p.text(Rect::new(q.x, q.y + 32.0, q.w, 18.0), n, Font::new(11.0).weight(500).center(), if on { ui.t.accent } else { ui.t.soft });
                 }
             }
+            self.shut(ui, l);
         }
 
-        let (open, back) = self.section(ui, l, w, "back", w.t("余白", "Empty area"), s.back != Back::Color || s.back_color != 0, true);
+        let (open, _) = self.section(ui, l, w, "window", w.t("窓", "Window"), "", false, Rank::Main);
+        if open {
+            let list = [
+                ("frameless", w.t("枠なし", "Frameless"), m.frameless, glyph::FRAME, Action::Frameless),
+                ("topmost", w.t("いつも手前", "Keep on top"), m.topmost, glyph::PIN, Action::Topmost),
+                ("mini", w.t("小窓", "Mini window"), m.mini, glyph::MINI, Action::Mini),
+                ("full", w.t("全画面", "Full screen"), m.full, glyph::FULL, Action::Fullscreen),
+            ];
+            let words = list.map(|l| l.1).join(" ");
+            if let Some(r) = l.block(&format!("{words} {}", w.t("いつも手前に置く", "window")), 86.0) {
+                for (i, (k, n, on, g, a)) in list.into_iter().enumerate() {
+                    let q = split(Rect::new(r.x, r.y + 43.0 * (i / 2) as f32, r.w, 37.0), 2, 6.0)(i % 2);
+                    if check(ui, ("deck-win", k), q, g, n, on) {
+                        cmds.push(Cmd::Do(a));
+                    }
+                }
+            }
+            self.shut(ui, l);
+        }
+        let (open, back) = self.section(ui, l, w, "back", w.t("余白", "Empty area"), match s.back { Back::Color => w.t("色", "Color"), Back::Blur => w.t("ぼかし", "Blur"), Back::Image => w.t("画像", "Image") }, s.back != Back::Color || s.back_color != 0, Rank::Side);
         if back {
             (s.back, s.back_color) = (Back::Color, 0);
         }
@@ -981,21 +1150,7 @@ impl Deck {
                     Back::Blur => {}
                 }
             }
-        }
-        let (open, _) = self.section(ui, l, w, "window", w.t("窓", "Window"), false, true);
-        if open {
-            for (k, n, on, c) in [
-                ("frameless", w.t("枠なし", "Frameless"), m.frameless, Cmd::Do(Action::Frameless)),
-                ("topmost", w.t("いつも手前に置く", "Keep on top"), m.topmost, Cmd::Do(Action::Topmost)),
-                ("mini", w.t("小窓", "Mini window"), m.mini, Cmd::Do(Action::Mini)),
-                ("full", w.t("全画面", "Full screen"), m.full, Cmd::Do(Action::Fullscreen)),
-            ] {
-                if let Some(r) = l.row(n) {
-                    if switch(ui, ("deck-win", k), r, n, on) {
-                        cmds.push(c);
-                    }
-                }
-            }
+            self.shut(ui, l);
         }
     }
 
@@ -1090,13 +1245,23 @@ impl Deck {
             }
         }
         let list: Vec<_> = s.profiles.iter().map(|p| (p.id, p.name.clone(), p.key, p.look.clone())).collect();
+        let head = l.y;
+        if !l.finding() {
+            // 選択の印は、札の並びの上を滑る
+            let cells: Vec<Rect> = (0..list.len()).map(|i| Rect::new(l.x, head + 68.0 * i as f32, l.w, 62.0)).collect();
+            for q in &cells {
+                ui.p.fill(*q, ROUND, ui.t.control.a(0.55));
+            }
+            ui.marker("pro-mark", &cells, list.iter().position(|p| p.0 == s.profile), true);
+        }
         for (n, (pid, name, key, look)) in list.iter().enumerate() {
             let devs = |i: usize| look.roles[i].as_ref().map(|r| s.devices.get(&r.id).map(|d| d.name.clone()).filter(|n| !n.is_empty()).unwrap_or(r.device.name.clone()));
             let sub: Vec<String> = [devs(0), devs(1)].into_iter().flatten().collect();
             let Some(r) = l.block(&format!("{} {name}", w.t("プロファイル", "profile")), 68.0) else { continue };
-            let q = Rect::new(r.x, r.y, r.w, 62.0);
-            let on = s.profile == *pid;
             let k = id(("pro", *pid));
+            let y = if l.finding() { r.y } else { head + 68.0 * ui.go(id((k, "y")), n as f32, motion::SHUFFLE) };
+            let q = Rect::new(r.x, y, r.w, 62.0);
+            let on = s.profile == *pid;
             if self.rename == Some(*pid) {
                 ui.p.fill(q, 8.0, ui.t.control);
                 if self.name.is_none() {
@@ -1114,10 +1279,10 @@ impl Deck {
                 let (over, down, hit) = ui.press(k, body);
                 let o = ui.go(id((k, "o")), on as u8 as f32, motion::TINT);
                 let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, motion::HOVER);
-                ui.p.fill(q, 8.0, ui.t.control.a(0.55).mix(ui.t.tint, o).mix(ui.t.hover, h * (1.0 - o)));
-                if o > 0.0 {
-                    ui.p.stroke(q, 8.0, ui.t.accent.a(o), 1.5);
+                if l.finding() {
+                    ui.p.fill(q, ROUND, ui.t.control.a(0.55).mix(ui.t.tint, o));
                 }
+                ui.p.fill(q, ROUND, ui.t.hover.a(h * (1.0 - o)));
                 ui.p.text(Rect::new(q.x + 92.0, q.y + 9.0, q.w - 140.0, 24.0), name, Font::new(13.5).weight(600), ui.t.ink);
                 let note = if on && m.changed { w.t("変更あり", "Changed").to_string() } else { sub.join(" + ") };
                 let mut x = q.x + 92.0;
@@ -1165,7 +1330,9 @@ impl Deck {
             }
         }
         if let Some(r) = l.block(w.t("初めの状態に戻す", "Restore the initial state"), 44.0) {
-            if ui.button("pro-reset", Rect::new(r.x, r.y + 4.0, r.w, 34.0), w.t("初めの状態に戻す", "Restore the initial state"), Look::Plain) {
+            let n = w.t("初めの状態に戻す", "Restore the initial state");
+            let nw = ui.p.measure(n, Font::new(13.5).weight(500), 300.0).0 + 48.0;
+            if ui.icon_label("pro-reset", Rect::new(r.x - 12.0, r.y + 6.0, nw, 32.0), glyph::RESET, n, Look::Quiet) {
                 cmds.push(Cmd::Pro(Pro::Reset));
             }
         }
@@ -1176,45 +1343,60 @@ impl Deck {
     fn capture(&mut self, ui: &mut Ui, m: &Model, s: &mut Settings, l: &mut List, cmds: &mut Vec<Cmd>) {
         let w = m.w;
         let live = m.phase == Phase::Live;
-        let red = rgb(0xE5484D);
-        if let Some(r) = l.block(w.t("録画 開始 停止 一時停止", "record start stop pause"), 76.0) {
-            let q = Rect::new(r.x, r.y + 4.0, r.w, 64.0);
+        // 録画がいちばん大きい。静止画は、その隣ですぐ押せるようにする
+        if let Some(r) = l.block(w.t("録画 開始 停止 一時停止 静止画 スクリーンショット", "record start stop pause screenshot"), 100.0) {
+            let side = 96.0;
+            let q = Rect::new(r.x, r.y + 4.0, r.w - side - 8.0, 88.0);
+            let p = Rect::new(q.right() + 8.0, q.y, side, q.h);
+            let on = ui.go(id("deck-rec-on"), m.rec.is_some() as u8 as f32, motion::SELECT);
+            let ink = ui.t.ink.a(if live { 1.0 } else { 0.45 });
+            ui.p.fill(q, ROUND + 2.0, ui.t.control);
             match m.rec {
                 None => {
                     let k = id("deck-rec");
                     let (over, down, hit) = ui.press(k, q);
-                    let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.6, motion::HOVER);
-                    ui.p.fill(q, 10.0, ui.t.control.mix(ui.t.hover, h));
-                    let (cx, cy) = (q.x + 36.0, q.y + 32.0);
-                    ui.p.ring(cx, cy, 17.0, ui.t.ink.a(if live { 0.8 } else { 0.3 }), 2.0);
-                    ui.p.circle(cx, cy, 12.0 - down as u8 as f32, red.a(if live { 1.0 } else { 0.4 }));
-                    ui.p.text(Rect::new(q.x + 68.0, q.y + 10.0, q.w - 80.0, 24.0), w.t("録画を始める", "Start recording"), Font::new(14.0).weight(600), ui.t.ink.a(if live { 1.0 } else { 0.5 }));
-                    let n = if s.record == Record::Mixed { w.t("見えている配置のまま 1 本", "One file, as shown") } else { w.t("端末ごとに、再圧縮なし", "One file per device, no re-encoding") };
-                    ui.p.text(Rect::new(q.x + 68.0, q.y + 33.0, q.w - 80.0, 20.0), n, Font::new(12.0), ui.t.soft);
-                    ui.focus_ring(k, q, 10.0);
+                    let h = ui.go(id((k, "h")), (over && live) as u8 as f32, motion::HOVER);
+                    ui.p.fill(q, ROUND + 2.0, ui.t.hover.a(h));
+                    let sq = ui.squeeze(k, q, down && live);
+                    ui.p.text(Rect::new(q.x + 66.0, q.y + 22.0, q.w - 72.0, 24.0), w.t("録画を始める", "Record"), Font::new(15.0).weight(600), ink);
+                    ui.p.text(Rect::new(q.x + 66.0, q.y + 45.0, q.w - 72.0, 20.0), &match m.key(Action::Record) { "" => w.t("押すと始まります", "Click to start").to_string(), k => format!("{}{k}{}", w.t("", "Press "), w.t(" キーでも始まります", "")) }, Font::new(12.0), ui.t.soft);
+                    ui.release(sq);
+                    ui.focus_ring(k, q, ROUND + 2.0);
                     if hit && live {
                         cmds.push(Cmd::Do(Action::Record));
                     }
                 }
                 Some(c) => {
-                    ui.p.fill(q, 10.0, ui.t.control);
-                    let blink = c.paused || ui.still || (ui.now / 600.0) as u64 % 2 == 0;
-                    ui.p.circle(q.x + 22.0, q.y + 21.0, 5.0, if c.paused { ui.t.soft } else { red.a(if blink { 1.0 } else { 0.35 }) });
-                    ui.p.text(Rect::new(q.x + 36.0, q.y + 6.0, 130.0, 30.0), &if c.waiting { w.t("準備中", "Ready…").into() } else { clock(c.secs) }, Font::new(20.0).weight(600).tabular(), ui.t.ink);
-                    let n = if c.waiting { w.t("端末を回すと、すぐ始まります", "Turn the device to start sooner").to_string() } else { size_text(c.bytes) };
-                    ui.p.text(Rect::new(q.x + 16.0, q.y + 36.0, q.w - 130.0, 20.0), &n, Font::new(12.0).tabular(), ui.t.soft);
-                    let mut x = q.right() - 60.0;
-                    if ui.icon_sized("rec-stop", Rect::new(x, q.y + 8.0, 48.0, 48.0), 0, 16.0, w.t("止めて保存", "Stop and save"), false) {
+                    ui.p.text(Rect::new(q.x + 66.0, q.y + 12.0, q.w - 70.0, 30.0), &if c.waiting { w.t("準備中", "Ready…").into() } else { clock(c.secs) }, Font::new(21.0).weight(600).tabular(), ui.t.ink.a(if c.paused { 0.6 } else { 1.0 }));
+                    let n = if c.waiting { w.t("端末を回すと早く始まる", "Turn the device").to_string() } else if c.paused { w.t("一時停止中", "Paused").into() } else { size_text(c.bytes) };
+                    ui.p.text(Rect::new(q.x + 66.0, q.y + 40.0, q.w - 70.0, 16.0), &n, Font::new(12.0).tabular(), ui.t.soft);
+                    if ui.icon_sized("rec-stop", Rect::new(q.x + 6.0, q.y + 16.0, 56.0, 56.0), 0, 16.0, w.t("止めて保存", "Stop and save"), false) {
                         cmds.push(Cmd::Do(Action::Record));
                     }
-                    ui.p.fill(Rect::new(x + 15.0, q.y + 23.0, 18.0, 18.0), 3.0, red);
-                    if !c.raw {
-                        x -= 50.0;
-                        if ui.icon_sized("rec-pause", Rect::new(x, q.y + 8.0, 48.0, 48.0), if c.paused { glyph::PLAY } else { glyph::PAUSE }, 18.0, if c.paused { w.t("続ける", "Resume") } else { w.t("一時停止", "Pause") }, c.paused) {
-                            cmds.push(Cmd::Do(Action::Pause));
-                        }
+                    let n = if c.paused { w.t("続ける", "Resume") } else { w.t("一時停止", "Pause") };
+                    let nw = ui.p.measure(n, Font::new(13.5).weight(500), 200.0).0 + 44.0;
+                    if !c.raw && ui.icon_label("rec-pause", Rect::new(q.x + 56.0, q.y + 57.0, nw, 27.0), if c.paused { glyph::PLAY } else { glyph::PAUSE }, n, Look::Quiet) {
+                        cmds.push(Cmd::Do(Action::Pause));
                     }
                 }
+            }
+            // 始める点が、止める四角へ変わる
+            let (cx, cy) = (q.x + 34.0, q.y + q.h / 2.0);
+            ui.p.ring(cx, cy, 18.0, ink.mix(REC, on), 2.0);
+            let e = 12.0 - 4.5 * on;
+            ui.p.fill(Rect::new(cx - e, cy - e, e * 2.0, e * 2.0), (12.0 - 9.0 * on).clamp(0.0, e), REC.a(if live { 1.0 } else { 0.4 }));
+            let k = id("deck-shot");
+            let (over, down, hit) = ui.press(k, p);
+            let h = ui.go(id((k, "h")), (over && live) as u8 as f32, motion::HOVER);
+            ui.p.fill(p, ROUND + 2.0, ui.t.control.mix(ui.t.hover, h));
+            let sq = ui.squeeze(k, p, down && live);
+            ui.p.icon(Rect::new(p.x, p.y + 18.0, p.w, 26.0), glyph::CAMERA, 22.0, ink);
+            ui.p.text(Rect::new(p.x, p.y + 50.0, p.w, 20.0), w.t("静止画", "Screenshot"), Font::new(13.0).weight(600).center(), ink);
+            ui.release(sq);
+            ui.focus_ring(k, p, ROUND + 2.0);
+            ui.tip(k, p, &(w.t("静止画を撮る", "Take a screenshot").to_string() + &hint(m, Action::Shot)), false);
+            if hit && live {
+                cmds.push(Cmd::Do(Action::Shot));
             }
         }
         if let Some(r) = l.block(w.t("録画の方法 見たまま 元の画質", "recording method as shown original"), 40.0) {
@@ -1223,7 +1405,7 @@ impl Deck {
                 s.record = Record::ALL[n];
             }
         }
-        let (open, back) = self.section(ui, l, w, "replay", w.t("直前を保存", "Instant replay"), s.replay != 0, true);
+        let (open, back) = self.section(ui, l, w, "replay", w.t("直前を保存", "Instant replay"), "", s.replay != 0, Rank::Main);
         if back {
             s.replay = 0;
         }
@@ -1251,32 +1433,9 @@ impl Deck {
                     l.note(ui, w.t("選ぶと、押す前の映像をさかのぼって残せます。その間は GPU で圧縮し続けます", "Lets you save what just happened. The GPU encodes while this is on"));
                 }
             }
+            self.shut(ui, l);
         }
-        let (open, _) = self.section(ui, l, w, "shot", w.t("静止画", "Screenshot"), false, true);
-        if open {
-            if let Some(r) = l.block(w.t("静止画 スクリーンショット", "screenshot"), 44.0) {
-                let off = if live { Look::Primary } else { Look::Off };
-                if ui.icon_label("deck-shot", Rect::new(r.x, r.y, r.w, 36.0), glyph::CAMERA, w.t("静止画を撮る", "Take a screenshot"), off) && live {
-                    cmds.push(Cmd::Do(Action::Shot));
-                }
-            }
-            if let Some(r) = l.block(w.t("静止画の範囲 映像ごと", "screenshot what each device"), 40.0) {
-                if let Some(n) = ui.segmented("deck-each", Rect::new(r.x, r.y, r.w, 34.0), &[w.t("見えている配置", "As shown"), w.t("映像ごと", "Each device")], s.shot_each as usize) {
-                    s.shot_each = n == 1;
-                }
-            }
-            if let Some(r) = l.block(w.t("静止画の形式", "screenshot format png jpeg"), 40.0) {
-                if let Some(n) = ui.segmented("deck-format", Rect::new(r.x, r.y, r.w, 34.0), &["PNG", "JPEG"], (s.shot == ShotFormat::Jpeg) as usize) {
-                    s.shot = ShotFormat::ALL[n];
-                }
-            }
-            if let Some(r) = l.row(w.t("クリップボードにも入れる", "Copy to the clipboard too")) {
-                if switch(ui, "deck-copy", r, w.t("クリップボードにも入れる", "Copy to the clipboard too"), s.shot_copy) {
-                    s.shot_copy = !s.shot_copy;
-                }
-            }
-        }
-        let (open, _) = self.section(ui, l, w, "folder", w.t("保存したもの", "Saved files"), false, true);
+        let (open, _) = self.section(ui, l, w, "folder", w.t("保存したもの", "Saved files"), "", false, Rank::Main);
         if open {
             if let Some(r) = l.block(w.t("保存先 フォルダー", "folder save to"), 42.0) {
                 let b = split(Rect::new(r.x, r.y, r.w, 34.0), 2, 6.0);
@@ -1304,6 +1463,26 @@ impl Deck {
                     l.y += 32.0;
                 }
             }
+            self.shut(ui, l);
+        }
+        let (open, _) = self.section(ui, l, w, "shot", w.t("静止画の撮り方", "Screenshot options"), &format!("{}・{}", if s.shot_each { w.t("映像ごと", "Each device") } else { w.t("見えている配置", "As shown") }, if s.shot == ShotFormat::Jpeg { "JPEG" } else { "PNG" }), false, Rank::Side);
+        if open {
+            if let Some(r) = l.block(w.t("静止画の範囲 映像ごと", "screenshot what each device"), 40.0) {
+                if let Some(n) = ui.segmented("deck-each", Rect::new(r.x, r.y, r.w, 34.0), &[w.t("見えている配置", "As shown"), w.t("映像ごと", "Each device")], s.shot_each as usize) {
+                    s.shot_each = n == 1;
+                }
+            }
+            if let Some(r) = l.block(w.t("静止画の形式", "screenshot format png jpeg"), 40.0) {
+                if let Some(n) = ui.segmented("deck-format", Rect::new(r.x, r.y, r.w, 34.0), &["PNG", "JPEG"], (s.shot == ShotFormat::Jpeg) as usize) {
+                    s.shot = ShotFormat::ALL[n];
+                }
+            }
+            if let Some(r) = l.row(w.t("クリップボードにも入れる", "Copy to the clipboard too")) {
+                if switch(ui, "deck-copy", r, w.t("クリップボードにも入れる", "Copy to the clipboard too"), s.shot_copy) {
+                    s.shot_copy = !s.shot_copy;
+                }
+            }
+            self.shut(ui, l);
         }
     }
 
@@ -1319,40 +1498,49 @@ impl Deck {
             for (i, f) in m.feeds.iter().enumerate() {
                 let Some(f) = f else { continue };
                 let t = ui.t;
-                ui.p.text(Rect::new(l.x, l.y + 4.0, l.w - 70.0, 24.0), &f.name, Font::new(13.0).weight(600), t.ink);
-                ui.p.text(Rect::new(l.x + l.w - 90.0, l.y + 4.0, 90.0, 24.0), &clock(f.secs), Font::new(12.0).right().tabular(), t.soft);
-                ui.p.text(Rect::new(l.x, l.y + 25.0, l.w, 20.0), &format!("{}  {} × {}", f.codec, f.size.0, f.size.1), Font::new(12.0).tabular(), t.soft);
-                l.y += 52.0;
-                graph(ui, Rect::new(l.x, l.y, l.w, 96.0), f, w);
-                l.y += 104.0;
+                ui.p.text(Rect::new(l.x, l.y + 4.0, l.w - 100.0, 24.0), &f.name, Font::new(14.0).weight(600), t.ink);
+                ui.p.text(Rect::new(l.x + 80.0, l.y + 4.0, l.w - 80.0, 24.0), &format!("{}  {} × {}", f.codec, f.size.0, f.size.1), Font::new(12.0).right().tabular(), t.soft);
+                // いちばん知りたいのは、滑らかに届いているか。数と一言を並べて大きく置く
                 let (c, text) = verdict(f, w);
-                ui.p.circle(l.x + 5.0, l.y + 11.0, 4.0, if c == Tone::Bad { t.danger } else if c == Tone::Good { t.accent } else { t.soft });
+                let c = if c == Tone::Bad { t.danger } else if c == Tone::Good { t.accent } else { t.soft };
+                let n = format!("{:.0}", f.fps);
+                let big = Font::new(34.0).weight(600).tabular();
+                ui.p.text(Rect::new(l.x - 1.0, l.y + 30.0, 80.0, 46.0), &n, big, t.ink);
+                ui.p.text(Rect::new(l.x + ui.p.measure(&n, big, 100.0).0 + 5.0, l.y + 45.0, 40.0, 26.0), "fps", Font::new(13.0).weight(500), t.soft);
                 let ft = Font::new(12.5).wrap();
-                let h = ui.p.measure(text, ft, l.w - 20.0).1;
-                ui.p.text(Rect::new(l.x + 18.0, l.y + 1.0, l.w - 18.0, h), text, ft, t.ink);
-                l.y += h + 10.0;
-                let rows = [
-                    (w.t("端末から届いた", "Arrived from device"), format!("{:.0} fps", f.fps)),
-                    (w.t("この PC が表示した", "Shown by this PC"), format!("{:.0} fps", f.shown)),
-                    (w.t("コマ落ち", "Dropped frames"), (f.skipped + f.failed).to_string()),
-                    (w.t("受信から表示", "Receive to display"), format!("{:.1} ms  (p95 {:.1})", f.p50, f.p95)),
+                let tw = l.w - 108.0;
+                let h = ui.p.measure(text, ft, tw).1;
+                let y = l.y + 54.0 - h / 2.0;
+                ui.p.fill(Rect::new(l.x + 96.0, l.y + 38.0, 2.0, 32.0f32.max(h)), 1.0, c);
+                ui.p.text(Rect::new(l.x + 108.0, y.max(l.y + 38.0), tw, h), text, ft, t.ink);
+                l.y += 82.0f32.max(46.0 + h);
+                graph(ui, Rect::new(l.x, l.y, l.w, 92.0), f, w);
+                l.y += 100.0;
+                let cells = [
+                    (w.t("この PC が表示", "Shown here"), format!("{:.0} fps", f.shown)),
+                    (w.t("コマ落ち", "Dropped"), (f.skipped + f.failed).to_string()),
                     (w.t("通信量", "Bitrate"), format!("{:.1} Mbps", f.mbps)),
+                    (w.t("受信から表示", "Display delay"), format!("{:.1} ms", f.p50)),
+                    (w.t("その遅い方 (p95)", "Slowest 5%"), format!("{:.1} ms", f.p95)),
                     (w.t("音の溜まり", "Audio buffer"), if f.audio_ms > 0 { format!("{} ms", f.audio_ms) } else { "–".into() }),
                 ];
-                for (a, b) in rows {
-                    ui.p.text(Rect::new(l.x, l.y, l.w * 0.55, 23.0), a, Font::new(12.5), t.soft);
-                    ui.p.text(Rect::new(l.x + l.w * 0.4, l.y, l.w * 0.6, 23.0), &b, Font::new(12.5).weight(500).right().tabular(), t.ink);
-                    l.y += 23.0;
+                for (j, (a, b)) in cells.into_iter().enumerate() {
+                    let q = split(Rect::new(l.x, l.y + 44.0 * (j / 3) as f32, l.w, 40.0), 3, 8.0)(j % 3);
+                    ui.p.text(Rect::new(q.x, q.y, q.w + 6.0, 18.0), a, Font::new(11.0), t.soft);
+                    ui.p.text(Rect::new(q.x, q.y + 17.0, q.w, 20.0), &b, Font::new(14.0).weight(600).tabular(), t.ink);
                 }
-                l.y += 14.0;
+                l.y += 90.0;
+                ui.p.text(Rect::new(l.x, l.y - 2.0, l.w, 18.0), &format!("{} {}", w.t("つないでから", "Connected for"), clock(f.secs)), Font::new(11.5).tabular(), t.soft);
+                l.y += 26.0;
                 if i == 0 && m.two() {
                     ui.p.line((l.x, l.y - 4.0), (l.x + l.w, l.y - 4.0), t.line, 1.0);
                 }
             }
         }
-        let (open, _) = self.section(ui, l, w, "stats", w.t("映像の上に出す計測", "Statistics on the video"), false, true);
+        let (open, _) = self.section(ui, l, w, "stats", w.t("映像の上に出す計測", "Statistics on the video"), if s.stats { w.t("オン", "On") } else { w.t("オフ", "Off") }, false, Rank::Side);
         if open {
             stats_rows(ui, w, s, |words, h| l.block(words, h));
+            self.shut(ui, l);
         }
     }
 
@@ -1360,18 +1548,33 @@ impl Deck {
 
     fn bar(&mut self, ui: &mut Ui, m: &Model, s: &mut Settings, l: &mut List) {
         let w = m.w;
+        if !l.finding() {
+            ui.p.text(Rect::new(l.x, l.y + 2.0, l.w, 28.0), w.t("下のバーのボタン", "Bottom bar buttons"), Font::new(14.0).weight(600), ui.t.ink);
+            l.y += 30.0;
+        }
         l.note(ui, w.t("つかんで並べ替えます。選択中は Alt+↑↓ でも動かせます。入りきらないものは「その他」に入ります", "Drag to reorder, or press Alt+↑↓. Buttons that don’t fit go under More"));
         let mut all = s.bar.clone();
         all.extend(Item::ALL.iter().filter(|i| !s.bar.contains(i)));
         let n = s.bar.len();
         let top = l.y;
         let mut to = None;
-        for (j, i) in all.iter().enumerate() {
+        // つかんだ行は最後に描いて、ほかの行の上に浮かせる
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by_key(|j| self.grab.is_some_and(|g| g.0 == all[*j]));
+        for j in order {
+            let i = &all[j];
             let on = j < n;
-            let y = top + 38.0 * j as f32 + if on { 0.0 } else { 14.0 };
             let held = self.grab.filter(|g| g.0 == *i);
-            let y = held.map_or(y, |g| ui.input.at.1 - g.1);
             let k = id(("bar", *i as u32));
+            // 押しのけられた行は、空いた場所へ滑る。離した行も、指の所から収まる
+            let slot = 38.0 * j as f32 + if on { 0.0 } else { 14.0 };
+            let y = match held {
+                Some(g) => {
+                    ui.preset(id((k, "y")), ui.input.at.1 - g.1 - top);
+                    ui.input.at.1 - g.1
+                }
+                None => top + ui.go(id((k, "y")), slot, motion::SHUFFLE),
+            };
             let r = Rect::new(l.x - 6.0, y, l.w + 12.0, 36.0);
             let body = Rect::new(r.x, r.y, r.w - 60.0, r.h);
             if on {
@@ -1384,9 +1587,10 @@ impl Deck {
                 ui.focus = k;
             }
             let h = ui.go(id((k, "h")), (over || held.is_some()) as u8 as f32, motion::HOVER);
-            if held.is_some() {
-                ui.p.shadow(r, 8.0, 8.0, 0.25);
-                ui.p.fill(r, 8.0, ui.t.panel);
+            let up = ui.go(id((k, "up")), held.is_some() as u8 as f32, motion::HOVER);
+            if up > 0.0 {
+                ui.p.shadow(r, ROUND, 8.0, 0.25 * up);
+                ui.p.fill(r, ROUND, ui.t.panel.a(up));
             }
             ui.p.fill(r, 8.0, ui.t.hover.a(0.7 * h));
             if over {
@@ -1508,7 +1712,7 @@ pub fn verdict(f: &Feed, w: Words) -> (Tone, &'static str) {
     } else if lost >= 2.0 || got - shown > got * 0.08 + 1.0 {
         (Tone::Bad, w.t("この PC の表示が追いついていません。解像度を下げるか、GPU を変えてください", "This PC can’t keep up. Lower the resolution or change the GPU"))
     } else if got >= 50.0 {
-        (Tone::Good, w.t("順調です。届いた分をすべて表示しています", "Running well. Every frame is shown"))
+        (Tone::Good, w.t("順調です。届いた分をすべて表示中", "Running well. Every frame is shown"))
     } else if f.pace > 25.0 {
         (Tone::Info, w.t("端末が送るコマ数が少なめです。届いた分はすべて表示しています", "The device is sending fewer frames. All of them are shown"))
     } else {
@@ -1522,6 +1726,25 @@ fn hint(m: &Model, a: Action) -> String {
     } else {
         format!("  {}", m.key(a))
     }
+}
+
+/// 絵と名前のある、入れたり切ったりする札。
+pub fn check(ui: &mut Ui, key: impl std::hash::Hash, r: Rect, g: u16, name: &str, on: bool) -> bool {
+    let k = id(key);
+    let (over, down, hit) = ui.press(k, r);
+    let o = ui.go(id((k, "o")), on as u8 as f32, motion::TINT);
+    let h = ui.go(id((k, "h")), over as u8 as f32, motion::HOVER);
+    ui.p.fill(r, ROUND, ui.t.control.a(0.55).mix(ui.t.hover, h).mix(ui.t.tint, o));
+    if o > 0.0 {
+        ui.p.stroke(r.inset(0.75), ROUND, ui.t.accent.a(o), 1.5);
+    }
+    let c = ui.t.ink.mix(ui.t.accent, o);
+    let sq = ui.squeeze(k, r, down);
+    ui.p.icon(Rect::new(r.x + 12.0, r.y, 16.0, r.h), g, 14.0, c);
+    ui.p.text(Rect::new(r.x + 38.0, r.y, r.w - 44.0, r.h), name, Font::new(12.5).weight(500), c);
+    ui.release(sq);
+    ui.focus_ring(k, r, ROUND);
+    hit
 }
 
 /// 名前と切り替えを 1 行に置く。
