@@ -385,8 +385,10 @@ impl Director {
                     let k = 1.0 - b.distance() / b.far;
                     if e == Exit::Dock {
                         // 端末に収まってから、画面が消える
-                        b.pic.set((1.0 - smooth(k, 0.86, 0.96)).min(b.pic.now));
-                        b.alpha.set(if b.still() { 0.0 } else { (1.0 - smooth(k, 0.96, 0.994)).min(b.alpha.now) });
+                        b.pic.set((1.0 - smooth(k, 0.84, 0.95)).min(b.pic.now));
+                        if b.still() || k > 0.985 {
+                            b.alpha.set(0.0);
+                        }
                     } else {
                         b.alpha.set((1.0 - smooth(k, 0.62, 0.97)).min(b.alpha.now));
                     }

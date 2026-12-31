@@ -72,6 +72,8 @@ pub const PLACE: Move = spring(0.44, 0.0);
 pub const REFRAME: Move = spring(0.34, 0.0);
 /// 待機画面の端末と、映像の間を行き来する。
 pub const GROW: Move = spring(0.60, 0.0);
+/// `GROW` で戻る映像が、端末の絵とほぼ重なるまで(ミリ秒)。
+pub const LANDED: f32 = 580.0;
 /// 下のバーへ隠れる、そこから戻る。
 pub const TUCK: Move = spring(0.40, 0.0);
 /// つかんで浮く。

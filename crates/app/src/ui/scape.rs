@@ -161,7 +161,8 @@ impl Overlay {
             self.water(ui, phase, &s, w);
             // 映像が端末ごと広がっている間は、描かない。戻るときは、着く少し前から下に敷く
             let out = m.phase == Phase::Live && m.feeds.iter().flatten().any(|f| f.rect.is_some());
-            let back = self.from_live && !ui.still && ui.now - self.phase_at < 430.0;
+            let back = self.landing && !ui.still && ui.now - self.phase_at < (motion::LANDED - 40.0) as f64;
+            ui.busy |= self.landing && !ui.still && ui.now - self.phase_at < 1000.0;
             if !out && !back {
                 self.phone(ui, m, s.body, phase, k);
             }
@@ -288,9 +289,10 @@ impl Overlay {
         };
         // 場面が変わったところでは、画面の中身も入れ替わる
         let a = if ui.still { 1.0 } else { motion::ENTER.after((ui.now - self.phase_at) as f32) };
+        let first = if self.landing && !ui.still { motion::ENTER.after((ui.now - self.phase_at) as f32 - motion::LANDED) } else { 1.0 };
         if k[0] > 0.0 {
             // 右上の端から下へなぞる
-            p.fade(k[0], || {
+            p.fade(k[0] * first, || {
                 home(1.0);
                 let sx = s.x + (vw - 26.0) * u;
                 let (y0, y1) = (s.y + 14.0 * u, s.y + 138.0 * u);

@@ -42,7 +42,7 @@ pub struct Overlay {
     /// 小さく重ねた映像の行き先と、それが変わった時刻。
     seat: Option<Rect>,
     /// 直前まで映像を出していた。
-    landing: bool,
+    pub(super) landing: bool,
     seat_at: f64,
     /// 隠した映像を戻すボタンの場所(画素)。
     pocket: Option<Rect>,
@@ -260,7 +260,7 @@ impl Overlay {
                 }
             }
             // 映像が端末へ戻り終わるまでは、上に重ねない
-            let wait = if self.landing && !ui.still { self.phase_at + 460.0 } else { 0.0 };
+            let wait = if self.landing && !ui.still { self.phase_at + motion::LANDED as f64 } else { 0.0 };
             if ui.now < wait {
                 at(wait);
             }
