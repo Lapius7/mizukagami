@@ -846,7 +846,7 @@ impl Ui {
         if o > 0.0 {
             self.p.stroke(q, ROUND, self.t.accent.a(o), 2.0);
         }
-        self.focus_ring(k, r, 8.0);
+        self.focus_ring(k, r, ROUND);
         self.tip(k, r, tip, false);
         hit
     }
@@ -919,7 +919,7 @@ impl Ui {
     pub fn segmented(&mut self, key: impl Hash, r: Rect, items: &[&str], sel: usize) -> Option<usize> {
         let k = id(key);
         self.order.push((k, r));
-        self.p.fill(r, 8.0, self.t.control);
+        self.p.fill(r, ROUND, self.t.control);
         let w = (r.w - 4.0) / items.len() as f32;
         let cell = |i: f32| Rect::new(r.x + 2.0 + w * i, r.y + 2.0, w, r.h - 4.0);
         let x = self.go(id((k, "x")), sel as f32, motion::SELECT);
@@ -953,7 +953,7 @@ impl Ui {
                 new = Some(sel + 1);
             }
         }
-        self.focus_ring(k, r, 8.0);
+        self.focus_ring(k, r, ROUND);
         new.filter(|n| *n != sel)
     }
 
@@ -963,11 +963,11 @@ impl Ui {
         let (over, down, hit) = self.press(k, r);
         let open = self.popup.as_ref().is_some_and(|p| p.id == k);
         let bg = self.tone(k, over || open, down, self.t.control);
-        self.p.fill(r, 8.0, bg);
+        self.p.fill(r, ROUND, bg);
         let s = items.get(sel).map_or("", |s| s.as_str());
         self.p.text(Rect::new(r.x + 12.0, r.y, r.w - 40.0, r.h), s, Font::new(13.5), self.t.ink);
         self.p.icon(Rect::new(r.right() - 30.0, r.y, 20.0, r.h), glyph::DOWN, 10.0, self.t.soft);
-        self.focus_ring(k, r, 8.0);
+        self.focus_ring(k, r, ROUND);
         if hit && !open {
             self.popup = Some(Popup { id: k, at: r, items: items.to_vec(), selected: sel, cursor: sel, fresh: true, top: 0, pal: self.t });
             self.preset(id((k, "pop")), 0.0);
@@ -1089,9 +1089,9 @@ impl Ui {
         }
         let x = width(self, e, e.at);
         e.scroll = e.scroll.min(x).max(x - inner.w + 2.0).max(0.0);
-        self.p.fill(r, 8.0, self.t.control);
+        self.p.fill(r, ROUND, self.t.control);
         if on {
-            self.p.stroke(r, 8.0, self.t.accent, 2.0);
+            self.p.stroke(r, ROUND, self.t.accent, 2.0);
         }
         self.p.push_clip(Rect::new(inner.x - 2.0, r.y, inner.w + 4.0, r.h));
         let (a, b) = e.range();
@@ -1208,9 +1208,9 @@ impl Ui {
         // 濃い操作部の上では、下が透けないようにする
         self.t.panel.3 = 1.0;
         self.p.push_fade(a);
-        self.p.shadow(r, 12.0, 16.0, 0.28);
-        self.p.fill(r, 12.0, self.t.panel);
-        self.p.stroke(r, 12.0, self.t.line, 1.0);
+        self.p.shadow(r, ROUND + 4.0, 16.0, 0.28);
+        self.p.fill(r, ROUND + 4.0, self.t.panel);
+        self.p.stroke(r, ROUND + 4.0, self.t.line, 1.0);
         let fit = ((r.h - 8.0) / ITEM) as usize;
         for (i, s) in p.items.iter().enumerate().skip(p.top).take(fit) {
             let q = Rect::new(r.x + 4.0, r.y + 4.0 + (i - p.top) as f32 * ITEM, r.w - 8.0, ITEM);

@@ -112,7 +112,7 @@ pub fn scape((w, h): (f32, f32), pad: bool) -> Scape {
     let body = Rect::new((cx - pw / 2.0).round(), (horizon - ph - gap).round(), pw.round(), ph.round());
     let base = match form {
         Form::Wide | Form::Low => horizon - if form == Form::Wide { 34.0 } else { 18.0 },
-        Form::Tall => horizon + 122.0,
+        Form::Tall => horizon + 136.0,
         Form::Word => h / 2.0 + 28.0,
     };
     Scape { form, horizon, body, text, base }
@@ -145,19 +145,31 @@ impl Overlay {
                 let on = matches!(phase, Phase::Waiting) && self.step % 3 == i as u32;
                 ui.go(id(("phone", i)), on as u8 as f32, motion::GUIDE)
             });
-            let my = s.horizon * 2.0;
-            ui.p.clip(water, || {
-                ui.p.transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: my });
-                ui.p.fade(0.42, || self.phone(ui, m, s.body, phase, k));
-                ui.p.transform(Matrix3x2::identity());
-            });
-            // 下へ行くほど消える。細い水の筋で、影を切る
-            let deep = if s.form == Form::Tall { 58.0 } else { s.body.h * 0.80 };
+            // 影は、水のゆれの分だけ段ごとに横へずれる。下ほど粗く、大きくずれて消える
+            let deep = if s.form == Form::Tall { 44.0 } else { s.body.h * 0.80 };
+            // 波が広がっている間と、つないでいる間は、ゆれが強まる
+            let stir = if ui.still { 0.0 } else { self.waves.iter().map(|v| motion::RIPPLE.after((ui.now - v.at) as f32)).filter(|k| *k > 0.0 && *k < 1.0).map(|k| (1.0 - k) * (k * 8.0).min(1.0)).fold(if matches!(phase, Phase::Connecting(_)) { 0.55 } else { 0.0 }, f32::max) };
+            let beat = if stir > 0.0 { (ui.now / 230.0) as f32 } else { 0.0 };
+            ui.p.push_clip(water);
+            ui.p.push_fade(0.42);
+            let (mut y, mut tall, mut i) = (0.0f32, 9.0f32, 0);
+            while y < deep {
+                let far = y / deep;
+                let turn = i as f32 * 2.1;
+                let x = (0.35 + 2.6 * far) * turn.sin() + stir * (0.8 + 3.2 * far) * (turn + beat).sin();
+                ui.p.clip(Rect::new(0.0, s.horizon + y, w, tall), || {
+                    ui.p.transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: x, M32: s.horizon * 2.0 });
+                    self.phone(ui, m, s.body, phase, k);
+                    ui.p.transform(Matrix3x2::identity());
+                });
+                y += tall;
+                tall *= 1.22;
+                i += 1;
+            }
+            ui.p.pop_fade(0.42);
+            ui.p.pop_clip();
             ui.p.gradient(Rect::new(0.0, s.horizon, w, deep), 0.0, t.water.a(0.05), t.water);
             ui.p.fill(Rect::new(0.0, s.horizon + deep - 1.0, w, h), 0.0, t.water);
-            for (y, pen) in [(0.16, 1.0), (0.30, 1.5), (0.47, 2.0)] {
-                ui.p.fill(Rect::new(s.body.x - 4.0, (s.horizon + deep * y).round(), s.body.w + 8.0, pen), 0.0, t.water);
-            }
             self.water(ui, phase, &s, w);
             // 映像が端末ごと広がっている間は、描かない。戻るときは、着く少し前から下に敷く
             let out = m.phase == Phase::Live && m.feeds.iter().flatten().any(|f| f.rect.is_some());
@@ -238,9 +250,12 @@ impl Overlay {
         };
         ui.p.push_clip(Rect::new(0.0, s.horizon, w, 4000.0));
         if matches!(phase, Phase::Connecting(_)) {
+            // 横に案内があるときは、文字に掛かる前に消える広さにする
+            let far = s.body.w * 1.1;
+            let far = if s.form == Form::Tall { far } else { far.min(s.text.x + 24.0 - foot - s.body.w * 0.42) };
             for i in 0..3 {
                 let k = if ui.still { 0.25 + i as f32 * 0.25 } else { (((ui.now - self.phase_at) / 2600.0) as f32 + i as f32 / 3.0).fract() };
-                ring(ui, foot, s.body.w * (0.42 + k * 1.1), (1.0 - k) * (k * 6.0).min(1.0) * 0.6, 2.4);
+                ring(ui, foot, s.body.w * 0.42 + k * far, (1.0 - k) * (k * 6.0).min(1.0) * 0.6, 2.4);
             }
             // ゆっくり広がる波なので、毎秒 30 回で足りる。映像の始まりと重なるため、描く量を抑える
             if !ui.still {
@@ -474,6 +489,7 @@ impl Overlay {
     fn stand(s: &Scape) -> f32 {
         match s.form {
             Form::Wide | Form::Low => s.horizon - 4.0,
+            Form::Tall => s.base + 16.0,
             _ => s.base + 6.0,
         }
     }

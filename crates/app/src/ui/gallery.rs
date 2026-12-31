@@ -330,8 +330,8 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
         go(&format!("hint-{n}"), std, 1.0, LIGHT, with(true, &|m| m.hint = Some(h)), none());
         go(&format!("hint-{n}-en"), std, 1.0, DARK, with(false, &|m| m.hint = Some(h)), none());
     }
-    go("hint-broken", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.hint = Some(Hint::Broken); }), none());
-    go("hint-slow", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.hint = Some(Hint::Slow); }), none());
+    go("hint-broken", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.pad = true; m.hint = Some(Hint::Broken); }), none());
+    go("hint-slow", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.pad = true; m.hint = Some(Hint::Slow); }), none());
     go("lost", std, 1.0, DARK, with(true, &|m| m.toasts = vec![Toast::new(1, "iPhone との通信が途切れました".into(), Tone::Bad, None, 1e9)]), none());
     let one = |m: &mut Model| {
         m.phase = Phase::Live;
