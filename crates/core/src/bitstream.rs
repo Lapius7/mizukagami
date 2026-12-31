@@ -124,14 +124,30 @@ fn finish(w: u64, h: u64, crop: [u64; 4], depth: u32, c: Color) -> Option<SeqInf
     })
 }
 
+/// H.264 の見出しのうち、絵を出す順番と、溜める数に関わる部分。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Order {
+    pub profile: u8,
+    pub level: u8,
+    pub poc: u8,
+    pub refs: u32,
+    /// 書かれていれば、並べ替える数と溜める数。
+    pub limit: Option<(u32, u32)>,
+}
+
 pub fn h264_sps(nal: &[u8]) -> Option<SeqInfo> {
+    let d = unescape(nal.get(1..)?);
+    h264_head(nal, &mut Bits { d: &d, p: 0 }).map(|h| h.0)
+}
+
+/// 色の情報まで読む。戻り値の最後は、VUI の有無を示すビットの位置。
+fn h264_head(nal: &[u8], b: &mut Bits) -> Option<(SeqInfo, Order, usize, bool)> {
     if nal.first()? & 0x1f != 7 {
         return None;
     }
-    let d = unescape(&nal[1..]);
-    let mut b = Bits { d: &d, p: 0 };
     let profile = b.u(8)?;
-    b.skip(16)?;
+    b.skip(8)?;
+    let mut order = Order { profile: profile as u8, level: b.u(8)? as u8, ..Default::default() };
     b.ue()?;
     let (mut chroma, mut depth) = (1, 8);
     if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
@@ -157,7 +173,9 @@ pub fn h264_sps(nal: &[u8]) -> Option<SeqInfo> {
         }
     }
     b.ue()?;
-    match b.ue()? {
+    let poc = b.ue()?;
+    order.poc = poc.min(9) as u8;
+    match poc {
         0 => {
             b.ue()?;
         }
@@ -176,7 +194,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<SeqInfo> {
         2 => {}
         _ => return None,
     }
-    b.ue()?;
+    order.refs = b.ue()?;
     b.skip(1)?;
     let w = (b.ue()? as u64 + 1) * 16;
     let hu = b.ue()? as u64 + 1;
@@ -196,8 +214,90 @@ pub fn h264_sps(nal: &[u8]) -> Option<SeqInfo> {
         let sy = sy * (2 - frame);
         crop = [b.ue()? as u64 * sx, b.ue()? as u64 * sx, b.ue()? as u64 * sy, b.ue()? as u64 * sy];
     }
-    let color = if b.u(1)? == 1 { vui_color(&mut b)? } else { Color { full: false, pri: 2, trc: 2, mat: 2 } };
-    finish(w, h, crop, depth, color)
+    let at = b.p;
+    let vui = b.u(1)? == 1;
+    let color = if vui { vui_color(b)? } else { Color { full: false, pri: 2, trc: 2, mat: 2 } };
+    Some((finish(w, h, crop, depth, color)?, order, at, vui))
+}
+
+/// VUI の残りを、並べ替えの制限の手前まで読み飛ばす。
+fn vui_middle(b: &mut Bits) -> Option<()> {
+    if b.u(1)? == 1 {
+        b.ue()?;
+        b.ue()?;
+    }
+    if b.u(1)? == 1 {
+        b.skip(65)?;
+    }
+    let mut hrd = false;
+    for _ in 0..2 {
+        if b.u(1)? == 1 {
+            hrd = true;
+            let n = b.ue()?;
+            if n > 31 {
+                return None;
+            }
+            b.skip(8)?;
+            for _ in 0..=n {
+                b.ue()?;
+                b.ue()?;
+                b.skip(1)?;
+            }
+            b.skip(20)?;
+        }
+    }
+    b.skip(1 + hrd as usize)
+}
+
+/// 絵を届いた順に出してよいことを書き足した見出しを作る。
+/// ミラーリングの映像は、届いた順にそのまま映す。見出しにそう書かれていないと、復号器は並べ替えに備えて
+/// 溜められるだけ溜めてから出すので、その枚数だけ遅れる。並べ替えると書かれたものには触らない。
+pub fn h264_in_order(nal: &[u8]) -> Option<(Order, Option<Vec<u8>>)> {
+    let d = unescape(nal.get(1..)?);
+    let mut b = Bits { d: &d, p: 0 };
+    let (_, mut order, at, vui) = h264_head(nal, &mut b)?;
+    if vui {
+        vui_middle(&mut b)?;
+        let here = b.p;
+        if b.u(1)? == 1 {
+            b.skip(1)?;
+            for _ in 0..4 {
+                b.ue()?;
+            }
+            order.limit = Some((b.ue()?, b.ue()?));
+        }
+        b.p = here;
+    }
+    let want = order.refs.max(1);
+    if order.refs > 16 || order.limit.is_some_and(|(sort, hold)| sort > 0 || hold <= want) {
+        return Some((order, None));
+    }
+    let mut o: Vec<bool> = (0..if vui { b.p } else { at }).map(|i| d[i >> 3] >> (7 - (i & 7)) & 1 == 1).collect();
+    if !vui {
+        // VUI がなければ、ほかの項目は「なし」で足す
+        o.push(true);
+        o.extend([false; 8]);
+    }
+    o.extend([true, true]);
+    for v in [0, 0, 16, 16, 0, want] {
+        let v = v + 1;
+        let n = 32 - v.leading_zeros();
+        o.extend((1..n).map(|_| false));
+        o.extend((0..n).rev().map(|i| v >> i & 1 == 1));
+    }
+    o.push(true);
+    let mut out = vec![nal[0]];
+    let mut z = 0;
+    for c in o.chunks(8) {
+        let v = c.iter().enumerate().fold(0u8, |a, (i, x)| a | (*x as u8) << (7 - i));
+        if z >= 2 && v <= 3 {
+            out.push(3);
+            z = 0;
+        }
+        out.push(v);
+        z = if v == 0 { z + 1 } else { 0 };
+    }
+    Some((order, Some(out)))
 }
 
 pub fn h265_sps(nal: &[u8]) -> Option<SeqInfo> {
@@ -360,4 +460,35 @@ pub fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
             &d[s + 3..e]
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 復号器に渡す見出しは、並べ替えなしと書き足すほかは、元と同じ意味になる。
+    #[test]
+    fn order_is_written_into_the_header() {
+        // 1548x1080、High、並べ替えの制限なし(VUI はある)
+        let a = [0x67u8, 0x64, 0, 0x2a, 0xac, 0xe8, 0x06, 0x10, 0x22, 0x7b, 0x97, 0x01, 0x6e, 0x04, 0x04, 0x02, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0x3c, 0x02];
+        // VUI ごとない見出し(640x360、Constrained Baseline)
+        let b = [0x67u8, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x2f, 0xf9, 0x50];
+        for n in [&a[..], &b[..]] {
+            let i = h264_sps(n).unwrap();
+            let (o, new) = h264_in_order(n).unwrap();
+            assert_eq!(o.limit, None);
+            let new = new.unwrap();
+            assert_eq!(h264_sps(&new), Some(i));
+            let (o2, again) = h264_in_order(&new).unwrap();
+            assert_eq!((o2.limit, again), (Some((0, o.refs.max(1))), None));
+            assert_eq!((o2.profile, o2.level, o2.poc, o2.refs), (o.profile, o.level, o.poc, o.refs));
+        }
+        // 途中で切れたものや壊れたものでも止まらない
+        for k in 0..a.len() {
+            let _ = h264_in_order(&a[..k]);
+            let mut c = a;
+            c[k] ^= 0xff;
+            let _ = h264_in_order(&c);
+        }
+    }
 }

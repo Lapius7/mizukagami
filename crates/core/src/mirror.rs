@@ -1,6 +1,6 @@
 //! 映像ストリームの枠組み。128 バイトの見出しと本文から、復号器に渡す形を作る。
 
-use crate::bitstream::{h264_sps, h265_sps, is_key, Codec, SeqInfo};
+use crate::bitstream::{h264_in_order, h264_sps, h265_sps, is_key, Codec, SeqInfo};
 
 pub const HEADER: usize = 128;
 /// 4K のキーフレームでも数 MiB に収まる。
@@ -25,6 +25,19 @@ impl VideoConfig {
     /// 開始符号を付けて並べたもの。
     pub fn annexb(&self) -> Vec<u8> {
         self.params.iter().flat_map(|p| [&[0, 0, 0, 1], &p[..]].concat()).collect()
+    }
+    /// 復号器に渡す形。H.264 は、届いた順に出してよいことを書き足す。録画には元の見出しを使う。
+    pub fn for_decoder(&self) -> Vec<u8> {
+        let fix = |p: &Vec<u8>| (self.codec == Codec::H264).then(|| h264_in_order(p)?.1).flatten().unwrap_or_else(|| p.clone());
+        self.params.iter().flat_map(|p| [&[0, 0, 0, 1], &fix(p)[..]].concat()).collect()
+    }
+    /// 記録に残す、H.264 の順番の情報。
+    pub fn order(&self) -> String {
+        let o = (self.codec == Codec::H264).then(|| self.params.iter().find_map(|p| h264_in_order(p))).flatten();
+        o.map_or(String::new(), |(o, n)| {
+            let l = o.limit.map_or("none".into(), |(a, b)| format!("{a}/{b}"));
+            format!(" profile={} level={} poc={} refs={} reorder={l}{}", o.profile, o.level, o.poc, o.refs, if n.is_some() { " (adjusted)" } else { "" })
+        })
     }
 }
 
