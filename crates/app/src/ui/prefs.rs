@@ -1,12 +1,13 @@
 //! 設定画面。左で項目を選び、右で変える。変えた内容はすぐに効く。
 //! ここに置くのは、たまに変えるもの。映しながら変えるものは、操作パネル(`deck`)に置く。
 
-use super::deck::{arrange_name, shape_name, stats_rows, swatches};
+use super::deck::{mini, shape_icon, shape_name, stats_rows, swatches};
 use super::kit::*;
 use super::model::Words;
 use super::paint::*;
+use super::sample;
 use receiver_core::motion;
-use receiver_core::layout::{Rect, WIPE_MAX, WIPE_MIN};
+use receiver_core::layout::{Rect, Wipe, WIPE_MAX, WIPE_MIN};
 use receiver_core::settings::*;
 
 /// 選択肢のうち、PC の状態で決まるもの。
@@ -83,6 +84,10 @@ pub struct Prefs {
     shown: bool,
     first: Settings,
     body: std::ops::Range<usize>,
+    /// 見せているページと、進んできた向き。
+    turn: (u32, f32),
+    /// 見本の上でつかんだ所。
+    hold: Option<(f32, f32)>,
 }
 
 /// キーを割り当てられるもの。
@@ -224,7 +229,7 @@ impl Rows {
         let lw = if low { self.w } else { self.w - wide - 60.0 };
         let f = Font::new(12.5).wrap();
         let nh = if note.is_empty() { 0.0 } else { ui.p.measure(note, f, lw).1 };
-        let h = if low { 14.0 + 22.0 + nh + 8.0 + 34.0 + 14.0 } else { (24.0 + nh + 28.0).max(60.0) };
+        let h = if low { 14.0 + 22.0 + nh + 8.0 + 34.0 + 14.0 } else { (24.0 + nh + 24.0).max(54.0) };
         let top = if low { self.y + 12.0 } else { self.y + (h - 22.0 - if nh > 0.0 { nh + 2.0 } else { 0.0 }) / 2.0 };
         ui.p.text(Rect::new(self.x, top, lw, 22.0), title, Font::new(14.0).weight(500), t.ink);
         if nh > 0.0 {
@@ -247,10 +252,23 @@ impl Rows {
         if self.finding() {
             return;
         }
-        self.y += 30.0;
-        ui.p.text(Rect::new(self.x, self.y, self.w, 24.0), s, Font::new(13.0).weight(600), ui.t.accent);
+        self.y += 26.0;
+        ui.p.text(Rect::new(self.x, self.y, self.w, 24.0), s, Font::new(15.0).weight(600), ui.t.ink);
         self.y += 30.0;
         self.first = true;
+    }
+    /// 大きな選択。題の下に、幅いっぱいの置き場所を返す。
+    fn wide(&mut self, ui: &mut Ui, title: &str, words: &str, h: f32, changed: Option<bool>) -> Option<(Rect, bool)> {
+        if !self.hit(&format!("{title} {words}")) {
+            return None;
+        }
+        self.y += if self.first { 6.0 } else { 18.0 };
+        self.first = true;
+        ui.p.text(Rect::new(self.x, self.y, self.w - 50.0, 26.0), title, Font::new(15.0).weight(600), ui.t.ink);
+        let back = changed == Some(true) && ui.icon_sized(("reset", title), Rect::new(self.x + self.w - 34.0, self.y - 4.0, 34.0, 34.0), glyph::RESET, 13.0, RESET.get(), false);
+        let r = Rect::new(self.x, self.y + 34.0, self.w, h);
+        self.y += 34.0 + h + 12.0;
+        Some((r, back))
     }
     fn say(&mut self, ui: &mut Ui, s: &str, c: Color) {
         if self.finding() {
@@ -285,6 +303,8 @@ impl Prefs {
             shown: false,
             first: Settings::from_store(&Store::parse("")),
             body: 0..0,
+            turn: (Page::Picture as u32, 0.0),
+            hold: None,
         }
     }
 
@@ -313,14 +333,23 @@ impl Prefs {
             self.asks.push(Ask::Close);
         }
         let mut to = None;
+        let cells: Vec<Rect> = (0..PAGES.len()).map(|i| Rect::new(10.0, if side > 100.0 { 54.0 } else { 12.0 } + i as f32 * step, side - 20.0, step - 4.0)).collect();
+        let now = PAGES.iter().position(|p| *p == self.page).filter(|_| self.query.is_empty());
+        let y = ui.go(id("page-at"), now.unwrap_or(0) as f32, motion::SELECT);
+        let on = ui.go(id("page-on"), now.is_some() as u8 as f32, motion::TINT);
+        if on > 0.0 {
+            let q = Rect::new(10.0, cells[0].y + y * step, side - 20.0, step - 4.0);
+            ui.p.fill(q, ROUND, t.panel.a(on));
+            ui.p.fill(Rect::new(q.x, q.y + 9.0, 3.0, q.h - 18.0), 1.5, t.accent.a(on));
+        }
         for (i, p) in PAGES.iter().enumerate() {
-            let r = Rect::new(10.0, if side > 100.0 { 54.0 } else { 12.0 } + i as f32 * step, side - 20.0, step - 4.0);
+            let r = cells[i];
             let k = id(("page", i));
             let (over, down, hit) = ui.press(k, r);
             let here = *p == self.page && self.query.is_empty();
             let on = ui.go(id((k, "on")), here as u8 as f32, motion::TINT);
             let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.6, motion::HOVER);
-            ui.p.fill(r, 8.0, t.panel.a(on).mix(t.hover.a(0.9), h * (1.0 - on) * 0.7));
+            ui.p.fill(r, ROUND, t.panel.a(0.55 * h * (1.0 - on)));
             let ink = t.soft.mix(t.accent, on);
             ui.p.icon(Rect::new(r.x + 6.0, r.y, 28.0, r.h), icon(*p), 16.0, ink);
             if side > 100.0 {
@@ -338,13 +367,16 @@ impl Prefs {
             self.go(p);
         }
         // 選択中の部品が見えるように送る
-        let area = Rect::new(side, 0.0, pw - side, ph);
+        let x = side + if pw < 720.0 { 24.0 } else { 36.0 };
+        let wide = (pw - x - (x - side)).min(700.0);
+        let top = 74.0;
+        let area = Rect::new(side, top, pw - side, ph - top);
         if ui.ring {
             if let Some((_, f)) = ui.focus_at().filter(|f| self.body.contains(&f.0)) {
                 if f.bottom() > ph - 24.0 {
                     self.scroll += f.bottom() - ph + 24.0;
-                } else if f.y < 24.0 {
-                    self.scroll += f.y - 24.0;
+                } else if f.y < top + 12.0 {
+                    self.scroll += f.y - top - 12.0;
                 }
             }
         }
@@ -355,25 +387,54 @@ impl Prefs {
         }
         self.scroll = self.scroll.clamp(0.0, self.max);
         let off = ui.go(id(("scroll", self.page as u32, self.query.is_empty())), self.scroll, motion::SCROLL);
-        let x = side + if pw < 720.0 { 24.0 } else { 36.0 };
-        let mut rows = Rows { x, y: 24.0 - (off * ui.p.scale).round() / ui.p.scale, w: (pw - x - (x - side)).min(700.0), first: true, find: self.query.clone(), hits: 0 };
-        let top = rows.y;
-        let first = ui.placed();
-        ui.p.push_clip(area);
+        // 見本は、操作を送っても見えるように上へ残す。低い窓では、いっしょに送る
+        let stage = self.query.is_empty() && matches!(self.page, Page::Picture | Page::Two | Page::Window | Page::Stats | Page::Share);
+        let tall = if stage { sample::TALL + 18.0 } else { 0.0 };
+        let stay = tall > 0.0 && ph >= 560.0;
+        let y0 = top - (off * ui.p.scale).round() / ui.p.scale;
+        let mut rows = Rows { x, y: y0, w: wide, first: true, find: self.query.clone(), hits: 0 };
         let title = if rows.finding() { w.t("見つかった設定", "Results") } else { page_name(self.page, w) };
-        ui.p.text(Rect::new(x, rows.y, rows.w * if side > 100.0 { 0.8 } else { 0.48 }, 40.0), title, Font::new(24.0).weight(600), t.ink);
+        // 選んだページが下にあれば下から、上にあれば上から寄る
+        let key = if rows.finding() { 99 } else { self.page as u32 };
+        if self.turn.0 != key {
+            let at = |k: u32| PAGES.iter().position(|p| *p as u32 == k).unwrap_or(0);
+            self.turn = (key, if at(key) >= at(self.turn.0) { 22.0 } else { -22.0 });
+            ui.preset(id("page-turn"), 0.0);
+            ui.preset(id("page-veil"), 0.4);
+        }
+        let low = (1.0 - ui.go(id("page-turn"), 1.0, motion::TURN)) * self.turn.1;
+        let veil = ui.go(id("page-veil"), 1.0, motion::ENTER);
+        ui.p.text(Rect::new(x, 24.0, rows.w * if side > 100.0 { 0.8 } else { 0.48 }, 40.0), title, Font::new(24.0).weight(600), t.ink);
+        let first = ui.placed();
         if side < 100.0 {
             // 狭い窓では、探す欄を見出しの横に置く
-            self.search(ui, w, fk, Rect::new(x + rows.w * 0.5, rows.y + 4.0, rows.w * 0.5 - 48.0, 32.0));
+            self.search(ui, w, fk, Rect::new(x + rows.w * 0.5, 28.0, rows.w * 0.5 - 48.0, 32.0));
         }
         if !rows.finding() && !matches!(self.page, Page::Share) {
-            let q = Rect::new(x + rows.w - 40.0, rows.y + 2.0, 40.0, 36.0);
+            let q = Rect::new(x + rows.w - 40.0, 26.0, 40.0, 36.0);
             let items = [w.t("このページを初期値に戻す", "Reset this page").to_string()];
             if ui.menu("page-more", q, glyph::MORE, w.t("その他", "More"), &items) == Some(0) {
                 self.reset(s);
             }
         }
-        rows.y += 54.0;
+        ui.p.push_clip(area);
+        ui.p.push_shift(0.0, low);
+        ui.p.push_fade(veil);
+        if stage {
+            let r = Rect::new(x, if stay { top } else { y0 }, wide, sample::TALL);
+            match self.page {
+                Page::Picture => sample::picture(ui, w, s, r),
+                Page::Two => sample::two(ui, w, s, r, &mut self.hold),
+                Page::Window => sample::window(ui, w, s, r),
+                Page::Stats => sample::stats(ui, w, s, r),
+                _ => sample::share(ui, w, s, r),
+            }
+        }
+        let under = Rect::new(side, if stay { top + tall - 8.0 } else { top }, pw - side, ph);
+        rows.y += tall;
+        ui.p.push_clip(under);
+        // 見本や見出しの下に送った部品は、押せないようにする
+        ui.blocked = Some(Rect::new(side, 0.0, pw - side, under.y));
         if rows.finding() {
             for p in PAGES {
                 self.one(p, ui, w, s, c, &mut rows);
@@ -385,13 +446,22 @@ impl Prefs {
         } else {
             self.one(self.page, ui, w, s, c, &mut rows);
         }
+        ui.blocked = None;
+        ui.p.pop_clip();
+        ui.p.pop_fade(veil);
+        ui.p.pop_pose();
         ui.p.pop_clip();
         self.body = first..ui.placed();
-        let height = rows.y - top + 48.0;
-        self.max = (height - ph).max(0.0);
+        let height = rows.y - y0 + 40.0;
+        self.max = (height - area.h).max(0.0);
+        if off > 0.5 {
+            let k = (off / 24.0).min(1.0);
+            ui.p.line((side, under.y - 0.5), (pw, under.y - 0.5), t.line.a(k), 1.0);
+        }
         if self.max > 0.0 {
-            let th = (ph * ph / height).max(32.0);
-            ui.p.fill(Rect::new(pw - 7.0, 4.0 + (ph - 8.0 - th) * off / self.max, 3.0, th), 1.5, t.press);
+            let (y, h) = (under.y + 4.0, ph - under.y - 8.0);
+            let th = (h * area.h / height).max(32.0);
+            ui.p.fill(Rect::new(pw - 7.0, y + (h - th) * (off / self.max).clamp(0.0, 1.0), 3.0, th), 1.5, t.press);
         }
     }
 
@@ -436,7 +506,7 @@ impl Prefs {
             Page::Stats => (s.stats, s.stats_shared, s.stats_items, s.stats_corner, s.stats_scale) = (d.stats, d.stats_shared, d.stats_items, d.stats_corner, d.stats_scale),
             Page::Save => (s.folder, s.record, s.record_auto, s.shot, s.shot_copy, s.shot_each, s.replay) = (String::new(), d.record, d.record_auto, d.shot, d.shot_copy, d.shot_each, d.replay),
             Page::Keys => s.keys = d.keys.clone(),
-            Page::General => (s.lang, s.theme, s.reduce_motion, s.tray) = (d.lang, d.theme, d.reduce_motion, d.tray),
+            Page::General => (s.lang, s.theme, s.reduce_motion, s.video_motion, s.tray) = (d.lang, d.theme, d.reduce_motion, d.video_motion, d.tray),
             Page::Share => {}
         }
     }
@@ -459,14 +529,15 @@ impl Prefs {
 
     fn picture(&mut self, ui: &mut Ui, w: Words, s: &mut Settings, c: &Choices, r: &mut Rows) {
         let d = self.first.clone();
-        let note = match s.quality {
-            Quality::Fast => w.t("1920×1080・60 fps。遅れを抑えます", "1920×1080 at 60 fps with the least delay"),
-            Quality::Fine => w.t("3840×2160・60 fps。細部を残します", "3840×2160 at 60 fps with the most detail"),
-            Quality::Custom => w.t("解像度とコマ数を自分で決めます", "Choose the resolution and frame rate"),
-        };
-        if let Some((q, back)) = r.row(ui, w.t("優先するもの", "Priority"), note, 300.0, Some(s.quality != d.quality)) {
+        if let Some((q, back)) = r.wide(ui, w.t("優先するもの", "Priority"), w.t("画質 低遅延 高画質 指定 解像度", "quality speed detail custom resolution"), 78.0, Some(s.quality != d.quality)) {
             let i = Quality::ALL.iter().position(|q| *q == s.quality).unwrap();
-            if let Some(n) = ui.segmented("quality", q, &[w.t("低遅延", "Speed"), w.t("高画質", "Detail"), w.t("指定", "Custom")], i) {
+            let own = format!("{}×{}・{} fps", s.width, s.height, s.fps);
+            let list = [
+                (w.t("低遅延", "Speed"), w.t("遅れを抑える", "The least delay"), "1920×1080・60 fps"),
+                (w.t("高画質", "Detail"), w.t("細部を残す", "The most detail"), "3840×2160・60 fps"),
+                (w.t("指定", "Custom"), w.t("自分で決める", "Choose your own"), own.as_str()),
+            ];
+            if let Some(n) = cards(ui, "quality", q, &list, i) {
                 s.quality = Quality::ALL[n];
             }
             if back {
@@ -517,6 +588,7 @@ impl Prefs {
             }
         }
         self.later(ui, w, c, r, w.t("ここまでの項目は、次に接続したときから効きます", "The settings above apply from the next connection"));
+        r.head(ui, w.t("この PC での見せ方", "On this PC"));
         if let Some((q, _)) = r.row(ui, w.t("コマの間隔を揃える", "Even frame pacing"), w.t("なめらかになる代わりに、最大 1 コマ分遅れます", "Smoother motion, up to one frame more delay"), 60.0, None) {
             if ui.toggle("smooth", q, s.smooth) {
                 s.smooth = !s.smooth;
@@ -583,14 +655,14 @@ impl Prefs {
         if let Some(v) = Self::dial(ui, "p-master", r, w.t("全体の音量", "Master volume"), "", s.master, Range::percent(0.0, 1.0, 1.0)) {
             s.master = v;
         }
-        let note = match s.buffer {
-            Buffer::Low => w.t("音の遅れを最小にします。通信が揺れると途切れることがあります", "The least delay. May break up when the network jitters"),
-            Buffer::Normal => w.t("通信の揺れに合わせて、遅れを自動で縮めます", "Shrinks the delay to match the network"),
-            Buffer::Safe => w.t("多めに溜めて、途切れにくくします", "Holds more to avoid gaps"),
-        };
-        if let Some((q, back)) = r.row(ui, w.t("音の溜め方", "Buffer"), note, CTL, Some(s.buffer != d.buffer)) {
+        let list = [
+            (w.t("低遅延", "Low"), w.t("遅れは最小。通信が揺れると途切れることがあります", "The least delay. May break up when the network jitters"), ""),
+            (w.t("標準", "Normal"), w.t("通信の揺れに合わせて、遅れを自動で縮めます", "Shrinks the delay to match the network"), ""),
+            (w.t("安定", "Safe"), w.t("多めに溜めて、途切れにくくします", "Holds more to avoid gaps"), ""),
+        ];
+        if let Some((q, back)) = r.wide(ui, w.t("音の溜め方", "Buffer"), w.t("遅れ 途切れ 低遅延 標準 安定", "latency low normal safe"), deep(ui, r.w, &list), Some(s.buffer != d.buffer)) {
             let i = Buffer::ALL.iter().position(|b| *b == s.buffer).unwrap();
-            if let Some(n) = ui.segmented("p-buffer", q, &[w.t("低遅延", "Low"), w.t("標準", "Normal"), w.t("安定", "Safe")], i) {
+            if let Some(n) = cards(ui, "p-buffer", q, &list, i) {
                 s.buffer = Buffer::ALL[n];
             }
             if back {
@@ -612,9 +684,13 @@ impl Prefs {
 
     fn two(&mut self, ui: &mut Ui, w: Words, s: &mut Settings, r: &mut Rows) {
         let d = self.first.clone();
-        if let Some((q, back)) = r.row(ui, w.t("並べ方", "Layout"), arrange_name(s.arrange, w), 340.0, Some(s.arrange != d.arrange)) {
+        if let Some((q, back)) = r.wide(ui, w.t("並べ方", "Layout"), w.t("1台 重ねる 左右 上下", "one overlay side stack"), 88.0, Some(s.arrange != d.arrange)) {
             let i = ArrangeKey::ALL.iter().position(|q| *q == s.arrange).unwrap();
-            if let Some(n) = ui.segmented("arrange", q, &[w.t("1台", "One"), w.t("重ねる", "Overlay"), w.t("左右", "Side"), w.t("上下", "Stack")], i) {
+            let names = [w.t("1台だけ", "One screen"), w.t("小さく重ねる", "Overlay"), w.t("左右に並べる", "Side by side"), w.t("上下に並べる", "Stacked")];
+            if let Some(n) = tiles(ui, "arrange", q, &names, i, |ui, i, c, on| {
+                let k = ArrangeKey::ALL[i];
+                mini(ui, c, k, Some((4.0, 3.0)), Some((9.0, 17.0)), &Wipe::default(), on, (k == ArrangeKey::Stack).then_some(1.0));
+            }) {
                 s.arrange = ArrangeKey::ALL[n];
             }
             if back {
@@ -652,14 +728,9 @@ impl Prefs {
 
     fn window(&mut self, ui: &mut Ui, w: Words, s: &mut Settings, c: &Choices, r: &mut Rows) {
         let d = self.first.clone();
-        let note = match s.shape {
-            Shape::Fit => w.t("端末を回すと、窓の向きも変わります", "The window turns when the device turns"),
-            Shape::Free => w.t("縦横を自由に変えられます", "Resize to any shape"),
-            _ => w.t("端末を回しても、窓の形を変えません", "Stays the same when the device turns"),
-        };
-        if let Some((q, back)) = r.row(ui, w.t("窓の形", "Window shape"), note, CTL, Some(s.shape != d.shape)) {
-            let items: Vec<String> = Shape::ALL.iter().map(|k| shape_name(*k, w).to_string()).collect();
-            if let Some(n) = ui.choose("p-shape", q, &items, Shape::ALL.iter().position(|q| *q == s.shape).unwrap()) {
+        let names: Vec<&str> = Shape::ALL.iter().map(|k| if *k == Shape::Fit { w.t("映像", "Video") } else { shape_name(*k, w) }).collect();
+        if let Some((q, back)) = r.wide(ui, w.t("窓の形", "Window shape"), &names.join(" "), 74.0, Some(s.shape != d.shape)) {
+            if let Some(n) = tiles(ui, "p-shape", q, &names, Shape::ALL.iter().position(|q| *q == s.shape).unwrap(), |ui, i, c, on| shape_icon(ui, Shape::ALL[i], (4.0, 3.0), Rect::new(c.x, c.y + 4.0, c.w, c.h - 6.0), if on { ui.t.accent } else { ui.t.ink })) {
                 s.shape = Shape::ALL[n];
             }
             if back {
@@ -708,6 +779,7 @@ impl Prefs {
                 s.topmost = !s.topmost;
             }
         }
+        r.head(ui, w.t("開き方と操作部", "Opening and controls"));
         if let Some((q, _)) = r.row(ui, w.t("前と同じ場所と大きさで開く", "Reopen at the same place and size"), w.t("切ると、毎回画面の中央に出します", "When off, opens in the center every time"), 60.0, None) {
             if ui.toggle("p-place", q, s.keep_place) {
                 s.keep_place = !s.keep_place;
@@ -753,21 +825,25 @@ impl Prefs {
                 }
             }
         }
-        let note = match s.pin {
-            Pin::Once => w.t("入力した端末は、次から番号なしでつながります", "Devices that entered a code connect freely afterwards"),
-            Pin::Always => w.t("つなぐたびに、番号の入力を求めます", "Asks for a code on every connection"),
-            Pin::Off => w.t("同じネットワークの誰でも映せます", "Anyone on this network can connect"),
-        };
-        if let Some((q, back)) = r.row(ui, w.t("番号(PIN)での確認", "Connection code"), note, 300.0, Some(s.pin != d.pin)) {
+        let list = [
+            (w.t("初回だけ", "First time"), w.t("一度入力した端末は、次から番号なしでつながります", "Devices that entered a code connect freely afterwards"), ""),
+            (w.t("毎回", "Always"), w.t("つなぐたびに番号を求めます", "Asks for a code on every connection"), ""),
+            (w.t("なし", "Off"), w.t("同じネットワークの誰でも映せます", "Anyone on this network can connect"), ""),
+        ];
+        if let Some((q, back)) = r.wide(ui, w.t("番号(PIN)での確認", "Connection code"), w.t("初回だけ 毎回 なし 暗証", "first time always off"), deep(ui, r.w, &list), Some(s.pin != d.pin)) {
             let i = Pin::ALL.iter().position(|p| *p == s.pin).unwrap();
-            if let Some(n) = ui.segmented("pin", q, &[w.t("初回だけ", "First time"), w.t("毎回", "Always"), w.t("なし", "Off")], i) {
+            if let Some(n) = cards(ui, "pin", q, &list, i) {
                 s.pin = Pin::ALL[n];
             }
             if back {
                 s.pin = d.pin;
             }
         }
-        if let Some((q, back)) = r.row(ui, w.t("使うネットワーク", "Network adapter"), w.t("iPhone から見つからないときに選びます", "Change this if iPhone cannot find this PC"), CTL, Some(!s.adapter.is_empty())) {
+        if let Some(v) = Self::dial(ui, "p-hold", r, w.t("切れた端末を待つ時間", "Wait for a lost device"), w.t("この間につなぎ直すと、同じ場所に戻ります", "Reconnect within this time to resume in place"), s.hold as f32, Range::new(0.0, 120.0, d.hold as f32, 5.0, if w.0 { "秒" } else { "s" })) {
+            s.hold = v as u32;
+        }
+        r.head(ui, w.t("iPhone から見つからないとき", "If iPhone can’t find this PC"));
+        if let Some((q, back)) = r.row(ui, w.t("使うネットワーク", "Network adapter"), w.t("Wi-Fi と同じネットワークのものを選びます", "Pick the one on the same network as your Wi-Fi"), CTL, Some(!s.adapter.is_empty())) {
             if let Some(n) = pick(ui, "adapter", q, &c.adapters, &s.adapter) {
                 s.adapter = n;
             }
@@ -787,9 +863,6 @@ impl Prefs {
             }
         }
         self.later(ui, w, c, r, w.t("映している間に変えた項目は、切断した後に効きます", "Changes made while mirroring apply after disconnecting"));
-        if let Some(v) = Self::dial(ui, "p-hold", r, w.t("切れた端末を待つ時間", "Wait for a lost device"), w.t("この間につなぎ直すと、同じ場所に戻ります", "Reconnect within this time to resume in place"), s.hold as f32, Range::new(0.0, 120.0, d.hold as f32, 5.0, if w.0 { "秒" } else { "s" })) {
-            s.hold = v as u32;
-        }
         r.head(ui, w.t("番号なしでつながる端末", "Remembered devices"));
         if s.trusted.is_empty() {
             r.say(ui, w.t("まだありません。番号を入力した端末がここに並びます", "None yet. Devices appear here after you enter a code"), ui.t.soft);
@@ -809,7 +882,6 @@ impl Prefs {
     }
 
     fn stats(&mut self, ui: &mut Ui, w: Words, s: &mut Settings, r: &mut Rows) {
-        r.say(ui, w.t("映像の上に出す数字です。グラフは、操作パネルの「状態」で見られます", "Numbers shown over the video. Graphs are in the panel under Status"), ui.t.soft);
         let (x, wide) = (r.x, r.w);
         stats_rows(ui, w, s, |words, h| {
             if !r.hit(words) {
@@ -834,14 +906,13 @@ impl Prefs {
                 s.folder.clear();
             }
         }
-        r.head(ui, w.t("録画", "Recording"));
-        let note = match s.record {
-            Record::Mixed => w.t("窓に見えている配置のまま、1 本の MP4 にします", "One MP4 with the layout you see"),
-            Record::Raw => w.t("受け取った映像を再圧縮せず、端末ごとの MP4 にします。始まるまで少し掛かることがあります", "One MP4 per device without re-encoding. May take a moment to start"),
-        };
-        if let Some((q, back)) = r.row(ui, w.t("録画の方法", "Recording"), note, 300.0, Some(s.record != d.record)) {
+        let list = [
+            (w.t("見たまま 1 本", "As shown"), w.t("窓に見えている配置のまま、1 本の MP4 にします", "One MP4 with the layout you see"), ""),
+            (w.t("端末ごとに元の画質", "Original"), w.t("再圧縮せず、端末ごとの MP4 にします。始まるまで少し掛かることがあります", "One MP4 per device without re-encoding. May take a moment to start"), ""),
+        ];
+        if let Some((q, back)) = r.wide(ui, w.t("録画の方法", "Recording"), w.t("見たまま 1 本 端末ごとに元の画質", "as shown original"), deep(ui, r.w, &list), Some(s.record != d.record)) {
             let i = Record::ALL.iter().position(|q| *q == s.record).unwrap();
-            if let Some(n) = ui.segmented("record", q, &[w.t("見たまま 1 本", "As shown"), w.t("端末ごとに元の画質", "Original")], i) {
+            if let Some(n) = cards(ui, "record", q, &list, i) {
                 s.record = Record::ALL[n];
             }
             if back {
@@ -956,26 +1027,49 @@ impl Prefs {
             Some(t) => r.say(ui, &format!("{}{t}{}", w.t("同じキーを使っていた「", "“"), w.t("」の割り当てを外しました", "” used the same key and was cleared")), ui.t.accent),
             None => r.say(ui, w.t("押すと変えられます。Delete で割り当てを外し、Esc でやめます", "Click to change. Delete clears, Esc cancels"), ui.t.soft),
         }
-        for (j, (slot, name, key)) in slots.iter().enumerate() {
-            if !r.hit(&format!("{name} {}", key_name(*key, w))) {
-                continue;
-            }
+        let two = r.w >= 560.0;
+        let (gap, cw) = if two { (36.0, (r.w - 36.0) / 2.0) } else { (0.0, r.w) };
+        let list: Vec<usize> = (0..slots.len()).filter(|j| r.hit(&format!("{} {}", slots[*j].1, key_name(slots[*j].2, w)))).collect();
+        let half = if two { list.len().div_ceil(2) } else { list.len() };
+        let top = r.y;
+        for (n, j) in list.iter().copied().enumerate() {
+            let (slot, name, key) = &slots[j];
             let t = ui.t;
-            if j > 0 {
-                ui.p.line((r.x, r.y), (r.x + r.w, r.y), t.line, 1.0);
+            let (col, line) = (n / half, n % half);
+            let c = Rect::new(r.x + (cw + gap) * col as f32, top + 42.0 * line as f32, cw, 42.0);
+            if line > 0 {
+                ui.p.line((c.x, c.y), (c.right(), c.y), t.line, 1.0);
             }
-            ui.p.text(Rect::new(r.x, r.y, r.w - 200.0, 44.0), name, Font::new(14.0), t.ink);
-            let q = Rect::new(r.x + r.w - 150.0, r.y + 5.0, 150.0, 34.0);
+            let q = Rect::new(c.right() - 104.0, c.y + 6.0, 104.0, 30.0);
             let on = self.catch == Some(*slot);
             let k = key_name(*key, w);
             let label = if on { w.t("キーを押す", "Press a key") } else if k.is_empty() { w.t("なし", "None") } else { &k };
-            if ui.button(("key", j), q, label, if on { Look::Primary } else { Look::Plain }) {
+            let id = id(("key", j));
+            let (over, down, hit) = ui.press(id, q);
+            // キーの頭に見せる。押し込むと、下の縁が沈む
+            let h = ui.go(super::kit::id((id, "h")), over as u8 as f32, motion::HOVER);
+            let o = ui.go(super::kit::id((id, "o")), on as u8 as f32, motion::TINT);
+            let d = if ui.still { 0.0 } else { ui.dip(id, down).clamp(0.0, 1.0) };
+            let bare = k.is_empty() && !on;
+            if !bare {
+                ui.p.fill(Rect::new(q.x, q.y + 2.0, q.w, q.h), ROUND - 1.0, t.press.mix(t.accent, o));
+            }
+            let face = Rect::new(q.x, q.y + 2.0 * d, q.w, q.h - 0.5);
+            ui.p.fill(face, ROUND - 1.0, if bare { t.hover.a(h) } else { t.panel.mix(t.control, h).mix(t.accent, o) });
+            if !bare {
+                ui.p.stroke(face, ROUND - 1.0, t.line.a(1.0 - o), 1.0);
+            }
+            ui.p.text(face, label, Font::new(13.0).weight(if bare { 400 } else { 600 }).center(), if bare { t.soft } else { t.ink.mix(t.on_accent, o) });
+            ui.focus_ring(id, q, ROUND - 1.0);
+            let own = matches!(slot, Slot::Action(i) if *key != Action::ALL[*i].default_key());
+            ui.p.text(Rect::new(c.x, c.y, c.w - if own { 142.0 } else { 112.0 }, c.h), name, Font::new(13.5), t.ink);
+            if hit {
                 self.catch = if on { None } else { Some(*slot) };
                 self.took = None;
             }
             if let Slot::Action(i) = slot {
                 let d = Action::ALL[*i].default_key();
-                if *key != d && ui.icon_sized(("key-back", j), Rect::new(q.x - 40.0, q.y, 34.0, 34.0), glyph::RESET, 13.0, RESET.get(), false) {
+                if *key != d && ui.icon_sized(("key-back", j), Rect::new(q.x - 36.0, q.y - 1.0, 32.0, 32.0), glyph::RESET, 13.0, RESET.get(), false) {
                     let old = slots.iter().find(|o| o.2 == d && d != Key::default());
                     if let Some(o) = old {
                         match o.0 {
@@ -987,8 +1081,8 @@ impl Prefs {
                     s.keys[*i] = d;
                 }
             }
-            r.y += 44.0;
         }
+        r.y = top + 42.0 * half as f32;
     }
 
     fn general(&mut self, ui: &mut Ui, w: Words, s: &mut Settings, c: &Choices, r: &mut Rows) {
@@ -998,10 +1092,19 @@ impl Prefs {
                 s.lang = Lang::ALL[n];
             }
         }
-        if let Some((q, _)) = r.row(ui, w.t("テーマ", "Theme"), "", CTL, None) {
-            let items = [w.t("Windows に合わせる", "Match Windows").to_string(), w.t("明るい", "Light").into(), w.t("暗い", "Dark").into()];
-            if let Some(n) = ui.choose("theme", q, &items, Theme::ALL.iter().position(|l| *l == s.theme).unwrap()) {
+        if let Some((q, _)) = r.wide(ui, w.t("テーマ", "Theme"), w.t("明るい 暗い 配色", "light dark"), 104.0, None) {
+            let names = [w.t("Windows に合わせる", "Match Windows"), w.t("明るい", "Light"), w.t("暗い", "Dark")];
+            if let Some(n) = tiles(ui, "theme", q, &names, Theme::ALL.iter().position(|l| *l == s.theme).unwrap(), |ui, i, c, _| {
+                let tw = c.w.min(c.h * 1.8);
+                sample::theme(ui, Rect::new(c.x + (c.w - tw) / 2.0, c.y, tw, c.h), Theme::ALL[i]);
+            }) {
                 s.theme = Theme::ALL[n];
+            }
+        }
+        r.head(ui, w.t("動き", "Motion"));
+        if let Some((q, _)) = r.row(ui, w.t("映像をなめらかに移す", "Animate the video"), w.t("入れ替えや並べ替えで、映像が元の場所から移ります。画面共有にも映ります", "Screens glide when you swap or rearrange them. Viewers see it too"), 60.0, None) {
+            if ui.toggle("video-motion", q, s.video_motion) {
+                s.video_motion = !s.video_motion;
             }
         }
         if let Some((q, _)) = r.row(ui, w.t("動きを減らす", "Reduce motion"), w.t("Windows でアニメーションを切っているときは、いつも減らします", "Always on when Windows animations are off"), 60.0, None) {
@@ -1009,6 +1112,7 @@ impl Prefs {
                 s.reduce_motion = !s.reduce_motion;
             }
         }
+        r.head(ui, w.t("起動と終了", "Starting and closing"));
         if let Some((q, _)) = r.row(ui, w.t("Windows と同時に起動", "Start with Windows"), w.t("通知領域で待つ設定なら、窓を出さずに始めます", "Starts hidden if it stays in the notification area"), 60.0, None) {
             if ui.toggle("autostart", q, c.autostart) {
                 self.asks.push(Ask::Autostart(!c.autostart));
@@ -1043,4 +1147,54 @@ fn pick(ui: &mut Ui, key: &str, r: Rect, list: &[(String, String)], now: &str) -
     let names: Vec<String> = list.iter().map(|l| l.1.clone()).collect();
     let i = list.iter().position(|l| l.0 == now).unwrap_or(0);
     ui.choose(key, r, &names, i).map(|n| list[n].0.clone())
+}
+
+/// 説明つきの札。選択の印が、選んだ札へ滑る。
+fn cards(ui: &mut Ui, key: &str, r: Rect, list: &[(&str, &str, &str)], sel: usize) -> Option<usize> {
+    let gap = 8.0;
+    let cw = (r.w - gap * (list.len() as f32 - 1.0)) / list.len() as f32;
+    let cells: Vec<Rect> = (0..list.len()).map(|i| Rect::new(r.x + (cw + gap) * i as f32, r.y, cw, r.h)).collect();
+    let mut new = None;
+    for (i, q) in cells.iter().enumerate() {
+        if ui.tile((key, i), *q, false, "") {
+            new = Some(i);
+        }
+    }
+    ui.marker((key, "mark"), &cells, Some(sel), true);
+    for (i, ((title, note, low), q)) in list.iter().zip(&cells).enumerate() {
+        let on = ui.go(id((key, i, "on")), (i == sel) as u8 as f32, motion::TINT);
+        let c = q.inset(12.0);
+        ui.p.text(Rect::new(c.x, c.y - 2.0, c.w, 20.0), title, Font::new(14.0).weight(600), ui.t.ink.mix(ui.t.accent, on));
+        ui.p.text(Rect::new(c.x, c.y + 21.0, c.w + 2.0, if low.is_empty() { q.h } else { 18.0 }), note, if low.is_empty() { Font::new(12.0).wrap() } else { Font::new(12.0) }, ui.t.soft.mix(ui.t.ink, on * 0.4));
+        if !low.is_empty() {
+            ui.p.text(Rect::new(c.x, c.y + 38.0, c.w + 8.0, 18.0), low, Font::new(12.0).weight(500).tabular(), ui.t.soft.mix(ui.t.ink, on * 0.4));
+        }
+    }
+    new.filter(|n| *n != sel)
+}
+
+/// `cards` の高さ。いちばん長い説明が収まるだけ取る。
+fn deep(ui: &Ui, w: f32, list: &[(&str, &str, &str)]) -> f32 {
+    let cw = (w - 8.0 * (list.len() as f32 - 1.0)) / list.len() as f32 - 22.0;
+    46.0 + list.iter().map(|l| ui.p.measure(l.1, Font::new(12.0).wrap(), cw).1).fold(0.0, f32::max)
+}
+
+/// 絵の下に名前を置く札。`draw` に、絵の場所と、選ばれているかを渡す。
+fn tiles(ui: &mut Ui, key: &str, r: Rect, names: &[&str], sel: usize, draw: impl Fn(&Ui, usize, Rect, bool)) -> Option<usize> {
+    let gap = 8.0;
+    let cw = (r.w - gap * (names.len() as f32 - 1.0)) / names.len() as f32;
+    let cells: Vec<Rect> = (0..names.len()).map(|i| Rect::new(r.x + (cw + gap) * i as f32, r.y, cw, r.h)).collect();
+    let mut new = None;
+    for (i, q) in cells.iter().enumerate() {
+        if ui.tile((key, i), *q, false, "") {
+            new = Some(i);
+        }
+    }
+    ui.marker((key, "mark"), &cells, Some(sel), true);
+    for (i, (n, q)) in names.iter().zip(&cells).enumerate() {
+        let on = i == sel;
+        draw(ui, i, Rect::new(q.x + 10.0, q.y + 11.0, q.w - 20.0, q.h - 42.0), on);
+        ui.p.text(Rect::new(q.x + 2.0, q.bottom() - 26.0, q.w - 4.0, 18.0), n, Font::new(12.0).weight(if on { 600 } else { 500 }).center(), if on { ui.t.accent } else { ui.t.ink });
+    }
+    new.filter(|n| *n != sel)
 }

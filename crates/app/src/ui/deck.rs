@@ -1066,20 +1066,7 @@ impl Deck {
                 ui.marker("deck-shape-mark", &cells, Shape::ALL.iter().position(|k| *k == s.shape), true);
                 for (k, q) in Shape::ALL.iter().zip(cells) {
                     let on = s.shape == *k;
-                    let c = if on { ui.t.accent } else { ui.t.ink };
-                    let (rw, rh) = match k {
-                        Shape::Tall => (9.0, 16.0),
-                        Shape::Classic => (4.0, 3.0),
-                        Shape::Square => (1.0, 1.0),
-                        Shape::Fit => a,
-                        _ => (16.0, 9.0),
-                    };
-                    let b = fit(Rect::new(q.x + 8.0, q.y + 7.0, q.w - 16.0, 22.0), rw, rh);
-                    ui.p.stroke(b, 2.5, c, 1.4);
-                    if *k == Shape::Free {
-                        ui.p.line((b.x + b.w * 0.3, b.bottom() - 5.0), (b.right() - 4.0, b.bottom() - 5.0), c, 1.2);
-                        ui.p.line((b.right() - 4.0, b.y + b.h * 0.3), (b.right() - 4.0, b.bottom() - 5.0), c, 1.2);
-                    }
+                    shape_icon(ui, *k, a, Rect::new(q.x + 8.0, q.y + 7.0, q.w - 16.0, 22.0), if on { ui.t.accent } else { ui.t.ink });
                     let n = match k {
                         Shape::Fit => w.t("映像", "Video"),
                         _ => shape_name(*k, w),
@@ -1788,9 +1775,32 @@ pub fn swatches(ui: &mut Ui, key: &str, r: Rect, list: &[u32], now: u32) -> Opti
     out
 }
 
+/// 窓の形の印。`a` は、映像に合わせるときの形。
+pub fn shape_icon(ui: &Ui, k: Shape, a: (f32, f32), r: Rect, c: Color) {
+    let (rw, rh) = match k {
+        Shape::Tall => (9.0, 16.0),
+        Shape::Classic => (4.0, 3.0),
+        Shape::Square => (1.0, 1.0),
+        Shape::Fit => a,
+        _ => (16.0, 9.0),
+    };
+    let b = fit(r, rw, rh);
+    ui.p.stroke(b, 2.5, c, PEN);
+    match k {
+        // 映像に合わせる。枠の中が映像で埋まる
+        Shape::Fit => ui.p.fill(b.inset(3.0), 1.0, c.a(0.35)),
+        Shape::Free => {
+            let (x, y) = (b.right() - 4.0, b.bottom() - 4.0);
+            ui.p.path(&[(x - 6.0, y), (x, y), (x, y - 6.0)], false, None, Some((c, PEN)));
+            ui.p.line((x, y), (x - 7.0, y - 7.0), c, PEN);
+        }
+        _ => {}
+    }
+}
+
 /// 並べ方の縮図。
 #[allow(clippy::too_many_arguments)]
-fn mini(ui: &Ui, r: Rect, k: ArrangeKey, a: Option<(f32, f32)>, b: Option<(f32, f32)>, w: &Wipe, on: bool, ratio: Option<f32>) {
+pub fn mini(ui: &Ui, r: Rect, k: ArrangeKey, a: Option<(f32, f32)>, b: Option<(f32, f32)>, w: &Wipe, on: bool, ratio: Option<f32>) {
     let c = fit(r, ratio.unwrap_or(16.0 / 9.0), 1.0);
     ui.p.fill(c, 3.0, ui.t.press.a(0.8));
     let (x, y) = compose(c.w, c.h, k.into(), a, b, &Wipe { hidden: false, ..*w });

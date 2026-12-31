@@ -2,7 +2,8 @@
 
 use super::art;
 use super::deck::Deck;
-use super::gallery::{feed, looks, model};
+use super::gallery::{choices, feed, looks, model};
+use super::prefs::{Page, Prefs};
 use super::kit::*;
 use super::model::*;
 use super::overlay::Overlay;
@@ -569,6 +570,9 @@ pub fn motions(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
             ],
         );
     }
+    if want("set") {
+        set(gpu, &dir.join("set"));
+    }
     if want("fold") {
         let mut f = two();
         f.m.full = true;
@@ -609,5 +613,40 @@ pub fn motions(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
         f.act(Cmd::Do(Action::Swap));
         f.wait(1200.0);
         f.still(&dir.join("art-desk.png"), Eye::Own);
+    }
+}
+
+/// 設定の動き。ページの移り変わりと、見本の変わり方。
+fn set(gpu: &Arc<Gpu>, dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let (size, k) = ((920.0, 680.0), 0.75);
+    let mut ui = Ui::new(Painter::new(gpu, Kind::Image, ((size.0 * k) as u32, (size.1 * k) as u32), k).unwrap(), LIGHT);
+    let mut s = Settings::from_store(&Store::parse(""));
+    let c = choices(true, &s);
+    let (mut p, w) = (Prefs::new(), Words(true));
+    let mut now = 1000.0;
+    for i in 0..230 {
+        match i - 40 {
+            2 => (s.quality, s.width, s.height, s.fps) = (Quality::Custom, 1280, 720, 30),
+            40 => p.go(Page::Two),
+            70 => s.arrange = ArrangeKey::Side,
+            80 => s.arrange = ArrangeKey::Stack,
+            100 => s.arrange = ArrangeKey::Wipe,
+            // 見本の小さい映像をつかんで、左上へ放す
+            126 => (ui.input.inside, ui.input.at, ui.input.pressed, ui.input.down) = (true, (835.0, 210.0), true, true),
+            127..=138 => ui.input.at = (835.0 - 16.0 * (i - 166) as f32, 210.0 - 6.0 * (i - 166) as f32),
+            139 => (ui.input.released, ui.input.down) = (true, false),
+            160 => p.go(Page::Picture),
+            _ => {}
+        }
+        now += 1000.0 / 60.0;
+        ui.begin(now);
+        let _ = ui.paint(LIGHT.paper, 0, |ui| p.draw(ui, w, &mut s, &c));
+        ui.end_input();
+        if i >= 40 {
+            if let Some(Ok((w, h, px))) = ui.p.image().map(|t| ui.p.read(t)) {
+                let _ = shot::save(&shot::Image { w, h, px }, &dir.join(format!("{:04}.png", i - 39)));
+            }
+        }
     }
 }

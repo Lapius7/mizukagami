@@ -7,4 +7,5 @@ pub mod model;
 pub mod overlay;
 pub mod paint;
 pub mod prefs;
+pub mod sample;
 pub mod scape;

@@ -202,14 +202,10 @@ pub fn overlay(gpu: &Arc<Gpu>, dir: &Path, s: Shot) {
     write(&ui.p, &dir.join(format!("{}.png", s.name)));
 }
 
-pub fn prefs(gpu: &Arc<Gpu>, dir: &Path, name: &str, page: Page, ja: bool, t: Palette, size: (f32, f32), scale: f32, edit: impl Fn(&mut Settings), steps: &[&dyn Fn(&mut Input)]) {
-    let px = ((size.0 * scale) as u32, (size.1 * scale) as u32);
-    let mut ui = Ui::new(Painter::new(gpu, Kind::Image, px, scale).unwrap(), t);
-    let mut s = Settings::from_store(&Store::parse(""));
-    edit(&mut s);
+pub fn choices(ja: bool, s: &Settings) -> Choices {
     let auto = |n: &str| vec![(String::new(), n.to_string())];
     let w = Words(ja);
-    let c = Choices {
+    Choices {
         adapters: auto(w.t("自動", "Automatic")),
         outputs: auto(w.t("Windows の既定", "Windows default")),
         gpus: auto(w.t("自動(画面を出している GPU)", "Automatic (display GPU)")),
@@ -221,7 +217,15 @@ pub fn prefs(gpu: &Arc<Gpu>, dir: &Path, name: &str, page: Page, ja: bool, t: Pa
         busy: false,
         seen: !s.hide_settings,
         gpu: s.gpu.clone(),
-    };
+    }
+}
+
+pub fn prefs(gpu: &Arc<Gpu>, dir: &Path, name: &str, page: Page, ja: bool, t: Palette, size: (f32, f32), scale: f32, edit: impl Fn(&mut Settings), steps: &[&dyn Fn(&mut Input)]) {
+    let px = ((size.0 * scale) as u32, (size.1 * scale) as u32);
+    let mut ui = Ui::new(Painter::new(gpu, Kind::Image, px, scale).unwrap(), t);
+    let mut s = Settings::from_store(&Store::parse(""));
+    edit(&mut s);
+    let (w, c) = (Words(ja), choices(ja, &s));
     let mut p = Prefs::new();
     p.page = page;
     let mut now = 1000.0;
