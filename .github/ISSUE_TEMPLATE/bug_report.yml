@@ -1,0 +1,36 @@
+name: Bug report / 不具合の報告
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Mizukagami version / 版
+      placeholder: e.g. 0.0.5
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment / 環境
+      description: Windows version, GPU, iPhone or iPad model, and iOS or iPadOS version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 再現の手順
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What you expected and what happened / 期待した動きと実際の動き
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log / 記録
+      description: Settings > General > Open location. Do not attach settings.txt; it contains device names and keys. / settings.txt は端末の名前と鍵を含むので付けないでください。
+      render: text
