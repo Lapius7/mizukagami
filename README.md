@@ -22,7 +22,7 @@
   <a href="#troubleshooting">Troubleshooting</a>
 </p>
 
-<p align="center"><img src="docs/images/hero-en.png" alt="An iPad game with an iPhone hand camera in the corner, and the control panel beside it" width="100%"></p>
+<p align="center"><img src="docs/images/hero-en.png" alt="An iPad game with an iPhone screen overlaid in the corner, next to the control panel" width="100%"></p>
 
 ## Features
 

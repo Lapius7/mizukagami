@@ -22,7 +22,7 @@
   <a href="#困ったとき">困ったとき</a>
 </p>
 
-<p align="center"><img src="docs/images/hero-ja.png" alt="iPad のゲーム画面の隅に iPhone の手元カメラを重ね、横に操作パネルを開いた画面" width="100%"></p>
+<p align="center"><img src="docs/images/hero-ja.png" alt="iPad のゲーム画面の隅に iPhone の画面を重ね、横に操作パネルを開いた画面" width="100%"></p>
 
 ## できること
 
