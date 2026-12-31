@@ -107,7 +107,7 @@ impl Look {
             l.size = None;
             for r in l.roles.iter_mut().flatten() {
                 r.device.name.clear();
-                r.device.wipe = None;
+                (r.device.wipe, r.device.pad, r.device.seen) = (None, false, 0);
             }
             let mut s = Store(Default::default());
             l.write(&mut s, "l");

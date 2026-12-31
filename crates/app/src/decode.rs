@@ -230,31 +230,56 @@ impl Decoder {
     }
 }
 
+/// 画素から、復号したコマと同じ形の面を作る。
+fn plane(gpu: &Gpu, w: u32, h: u32, f: DXGI_FORMAT, n: u32, data: &[u8]) -> Result<ID3D11ShaderResourceView> {
+    unsafe {
+        let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+        let i = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr() as *const _, SysMemPitch: w * n, SysMemSlicePitch: 0 };
+        let (mut t, mut s) = (None, None);
+        gpu.dev.CreateTexture2D(&d, Some(&i), Some(&mut t))?;
+        let mut v = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: f, ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY, ..Default::default() };
+        v.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: 0, ArraySize: 1 };
+        gpu.dev.CreateShaderResourceView(&t.unwrap(), Some(&v), Some(&mut s))?;
+        Ok(s.unwrap())
+    }
+}
+
 /// 復号器のない環境(Wine)での点検用。届いたコマの代わりに、同じ大きさの縞を出す。
 pub struct Stand(ID3D11ShaderResourceView, ID3D11ShaderResourceView, u32, u32);
 
 impl Stand {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Stand> {
-        let make = |w: u32, h: u32, f: DXGI_FORMAT, n: usize, px: &dyn Fn(u32) -> [u8; 2]| -> Result<ID3D11ShaderResourceView> {
-            let data: Vec<u8> = (0..h).flat_map(|_| (0..w).flat_map(|x| px(x * 6 / w)[..n].to_vec())).collect();
-            unsafe {
-                let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: f, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
-                let i = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr() as *const _, SysMemPitch: w * n as u32, SysMemSlicePitch: 0 };
-                let (mut t, mut s) = (None, None);
-                gpu.dev.CreateTexture2D(&d, Some(&i), Some(&mut t))?;
-                let mut v = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: f, ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY, ..Default::default() };
-                v.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: 0, ArraySize: 1 };
-                gpu.dev.CreateShaderResourceView(&t.unwrap(), Some(&v), Some(&mut s))?;
-                Ok(s.unwrap())
-            }
-        };
         let (w, h) = (w.next_multiple_of(2), h.next_multiple_of(2));
         let bars = [[63u8, 102, 240], [173, 42, 26], [219, 16, 138], [32, 240, 118], [78, 214, 230], [188, 154, 16]];
-        Ok(Stand(make(w, h, DXGI_FORMAT_R8_UNORM, 1, &|i| [bars[i as usize][0], 0])?, make(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, 2, &|i| [bars[i as usize][1], bars[i as usize][2]])?, w, h))
+        let fill = |w: u32, h: u32, k: std::ops::Range<usize>| -> Vec<u8> { (0..h).flat_map(|_| (0..w).flat_map(|x| bars[(x * 6 / w) as usize][k.clone()].to_vec())).collect() };
+        Ok(Stand(plane(gpu, w, h, DXGI_FORMAT_R8_UNORM, 1, &fill(w, h, 0..1))?, plane(gpu, w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, 2, &fill(w / 2, h / 2, 1..3))?, w, h))
     }
     pub fn frame(&self, info: &SeqInfo, at: Stamp) -> Frame {
         Frame { y: self.0.clone(), c: self.1.clone(), _sample: None, tex_w: self.2, tex_h: self.3, depth: 8, info: info.clone(), at }
     }
+}
+
+/// 描いた絵(BGRA)を、端末から届いたコマと同じ形にする。画面の点検と、見本の映像に使う。
+pub fn painted(gpu: &Gpu, w: u32, h: u32, px: &[u8], seq: u64) -> Result<Frame> {
+    let (tw, th) = (w & !1, h & !1);
+    let mut y = vec![0u8; (tw * th) as usize];
+    let mut c = vec![0u8; (tw * th / 2) as usize];
+    for row in 0..th as usize {
+        let line = &px[row * w as usize * 4..];
+        for x in 0..tw as usize {
+            let q = &line[x * 4..x * 4 + 3];
+            let (b, g, r) = (q[0] as f32, q[1] as f32, q[2] as f32);
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            y[row * tw as usize + x] = l.round() as u8;
+            if row % 2 == 0 && x % 2 == 0 {
+                let i = row / 2 * tw as usize + x;
+                c[i] = ((b - l) / 1.8556 + 128.0).round().clamp(0.0, 255.0) as u8;
+                c[i + 1] = ((r - l) / 1.5748 + 128.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    let info = SeqInfo { width: tw, height: th, full_range: true, matrix: 1, primaries: 1, transfer: 1, bit_depth: 8 };
+    Ok(Frame { y: plane(gpu, tw, th, DXGI_FORMAT_R8_UNORM, 1, &y)?, c: plane(gpu, tw / 2, th / 2, DXGI_FORMAT_R8G8_UNORM, 2, &c)?, _sample: None, tex_w: tw, tex_h: th, depth: 8, info, at: Stamp { seq, recv_ns: 0 } })
 }
 
 impl Drop for Decoder {

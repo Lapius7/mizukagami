@@ -14,6 +14,7 @@ pub mod fairplay;
 pub mod layout;
 pub mod mdns;
 pub mod mirror;
+pub mod motion;
 pub mod mp4;
 pub mod net;
 pub mod ntp;

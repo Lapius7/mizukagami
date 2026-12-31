@@ -6,7 +6,6 @@ use crate::stage::Scene;
 use crate::util::{log, Event};
 use receiver_core::bitstream::split_annexb;
 use receiver_core::clock::now_ns;
-use receiver_core::layout::Rect;
 use receiver_core::mirror::{h264_from_params, VideoConfig, VideoPacket};
 use receiver_core::mp4::{Media, Writer, VIDEO_SCALE};
 use std::collections::VecDeque;
@@ -586,7 +585,7 @@ pub struct Mixed {
 pub fn output_size(scene: &Scene) -> (u32, u32) {
     let (cw, ch) = (scene.size.0.max(1) as f32, scene.size.1.max(1) as f32);
     let frames = scene.frames();
-    let l = scene.layers(&frames, scene.views(&frames), [None, None], (cw, ch), |r| r.map(|r| r.map(|r| (r, 1.0))));
+    let l = scene.layers(&frames, (cw, ch));
     let two = l.len() > 1;
     let k = l.first().map_or(1.0, |l| l.view.size(l.frame.info.width as f32, l.frame.info.height as f32).1 / l.rect.h.max(1.0));
     // 並べたときは画素が増えるので、圧縮の負荷を抑える
@@ -1058,8 +1057,8 @@ impl Job {
 /// 場面を、指定の大きさで描く。動きの途中ではなく、落ち着いた配置を使う。
 pub fn draw(gpu: &Gpu, comp: &Compositor, rtv: &ID3D11RenderTargetView, size: (f32, f32), scene: &Scene) {
     let frames = scene.frames();
-    let layers = scene.layers(&frames, scene.views(&frames), [None, None], size, |r: [Option<Rect>; 2]| r.map(|r| r.map(|r| (r, 1.0))));
-    comp.draw(gpu, rtv, size.0, size.1, &scene.back, &layers, None);
+    let layers = scene.layers(&frames, size);
+    comp.draw(gpu, rtv, size.0, size.1, &scene.back, &layers, None, false);
 }
 
 /// 音の届いた時刻。映像に足した遅延と揃える。

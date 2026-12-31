@@ -102,6 +102,8 @@ pub struct Painter {
     japanese: Option<IDWriteFontFallback>,
     formats: RefCell<HashMap<(u32, i32, u8), IDWriteTextFormat>>,
     round: ID2D1StrokeStyle,
+    /// 重ねて掛けている拡大とずらし。
+    pose: RefCell<Vec<Matrix3x2>>,
 }
 
 fn rf(r: &Rect) -> D2D_RECT_F {
@@ -109,6 +111,17 @@ fn rf(r: &Rect) -> D2D_RECT_F {
 }
 fn cf(c: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 }
+}
+/// `a` の後に `b` を掛ける。
+fn times(a: &Matrix3x2, b: &Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
 }
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
@@ -219,6 +232,7 @@ impl Painter {
                 japanese,
                 formats: RefCell::default(),
                 round: round.into(),
+                pose: RefCell::default(),
             })
         }
     }
@@ -270,6 +284,7 @@ impl Painter {
             self.dc.SetTarget(&b);
             self.dc.SetDpi(dpi, dpi);
             self.dc.BeginDraw();
+            self.pose.borrow_mut().clear();
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.Clear(Some(&cf(clear)));
         }
@@ -433,8 +448,26 @@ impl Painter {
             unsafe { self.dc.PopLayer() };
         }
     }
+    /// 掛けている拡大とずらしの内側で、さらに変形する。`identity` で元に戻す。
     pub fn transform(&self, m: Matrix3x2) {
+        let m = self.pose.borrow().last().map_or(m, |b| times(&m, b));
         unsafe { self.dc.SetTransform(&m) }
+    }
+    pub fn push_pose(&self, m: Matrix3x2) {
+        let m = self.pose.borrow().last().map_or(m, |b| times(&m, b));
+        self.pose.borrow_mut().push(m);
+        unsafe { self.dc.SetTransform(&m) }
+    }
+    pub fn pop_pose(&self) {
+        self.pose.borrow_mut().pop();
+        self.transform(Matrix3x2::identity());
+    }
+    /// `(x, y)` を中心に、大きさを変える。
+    pub fn push_scale(&self, (x, y): (f32, f32), s: f32) {
+        self.push_pose(Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: x * (1.0 - s), M32: y * (1.0 - s) });
+    }
+    pub fn push_shift(&self, x: f32, y: f32) {
+        self.push_pose(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: x, M32: y });
     }
     /// 別に描いた絵(BGRA)を置く。
     pub fn picture(&self, t: &Target, r: Rect, radius: f32) {

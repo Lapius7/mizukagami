@@ -150,11 +150,15 @@ pub struct Device {
     pub main: bool,
     /// 小さく重ねたときの場所。
     pub wipe: Option<Wipe>,
+    /// iPad なら、案内の絵も iPad にする。
+    pub pad: bool,
+    /// 最後につながった順。大きいほど新しい。
+    pub seen: u32,
 }
 
 impl Default for Device {
     fn default() -> Self {
-        Device { name: String::new(), views: Default::default(), camera: [false; 2], camera_crop: [None; 2], volume: 1.0, muted: None, delay_ms: 0, lag_ms: 0, balance: 0.0, tone: [0.0; 5], main: true, wipe: None }
+        Device { name: String::new(), views: Default::default(), camera: [false; 2], camera_crop: [None; 2], volume: 1.0, muted: None, delay_ms: 0, lag_ms: 0, balance: 0.0, tone: [0.0; 5], main: true, wipe: None, pad: false, seen: 0 }
     }
 }
 
@@ -231,6 +235,8 @@ impl Device {
             tone: s.floats::<5>(&k("tone")).filter(|t| t.iter().all(|v| v.is_finite())).map(|t| [t[0].clamp(-1.0, 1.0), t[1].clamp(-1.0, 1.0), t[2].clamp(-1.0, 1.0), t[3].clamp(-1.0, 1.0), t[4].clamp(0.0, 1.0)]).unwrap_or_default(),
             main: s.get(&k("main"), true),
             wipe: place(s, &k("wipe")),
+            pad: s.get(&k("pad"), false),
+            seen: s.get(&k("seen"), 0),
         }
     }
     pub(crate) fn write(&self, s: &mut Store, p: &str) {
@@ -254,6 +260,12 @@ impl Device {
         s.set(&k("balance"), format!("{:.3}", self.balance));
         s.set(&k("tone"), list(&self.tone));
         s.set(&k("main"), self.main);
+        if self.pad {
+            s.set(&k("pad"), true);
+        }
+        if self.seen > 0 {
+            s.set(&k("seen"), self.seen);
+        }
         if let Some(w) = &self.wipe {
             s.set(&k("wipe"), list(&[w.x, w.y, w.size]));
         }
@@ -369,6 +381,8 @@ pub struct Settings {
     pub theme: Theme,
     pub lang: Lang,
     pub reduce_motion: bool,
+    /// 映像の場所と大きさも、動かして移す。共有する相手にも見える。
+    pub video_motion: bool,
     pub arrange: ArrangeKey,
     pub wipe: Wipe,
     /// 主画面、副画面の縁取り。
@@ -537,6 +551,7 @@ impl Settings {
             theme: s.get("theme", Theme::default()),
             lang: s.get("lang", Lang::default()),
             reduce_motion: s.get("reduce_motion", false),
+            video_motion: s.get("video_motion", true),
             arrange: s.get("arrange", ArrangeKey::default()),
             wipe,
             styles: [Style::read(s, "style.main"), Style::read(s, "style.sub")],
@@ -613,6 +628,7 @@ impl Settings {
         s.set("theme", self.theme.key());
         s.set("lang", self.lang.key());
         s.set("reduce_motion", self.reduce_motion);
+        s.set("video_motion", self.video_motion);
         s.set("arrange", self.arrange.key());
         s.set("wipe", list(&[self.wipe.x, self.wipe.y, self.wipe.size]));
         s.set("back_color", format!("{:06x}", self.back_color));

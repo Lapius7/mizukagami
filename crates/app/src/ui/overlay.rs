@@ -3,27 +3,32 @@
 use super::kit::*;
 use super::model::*;
 use super::paint::*;
-use super::deck::{clock, arrange_icon, arrange_name, draw_item, item_name, stat_names, Deck, WIDTH};
+use super::scape::*;
+use receiver_core::motion;
+use super::deck::{arrange_icon, arrange_name, clock, item_name, stat_names, Deck, REC, WIDTH};
 use receiver_core::layout::{wipe_at, Rect, MIN_KEEP, WIPE_MAX, WIPE_MIN};
 use receiver_core::settings::{Action, ArrangeKey, Corner, Dock, Item, Settings, STATS};
-use windows_numerics::Matrix3x2;
-
-const STEP: f64 = 3400.0;
-/// 案内の動きは、この回数だけ見せたら止める。
-const STEPS: u32 = 3;
-/// 端末の画面をなぞる動きの長さ。
-const SWIPE: f64 = 900.0;
 
 pub struct Overlay {
     pub cmds: Vec<Cmd>,
     last_move: f64,
     last_at: (f32, f32),
-    step: u32,
-    step_at: f64,
+    pub(super) step: u32,
+    pub(super) step_at: f64,
     drag: Option<Drag>,
+    /// つかんで動かした、最近の場所と時刻。離したときの勢いを測る。
+    trail: Vec<(f64, (f32, f32))>,
     press_at: Option<(f32, f32)>,
     phase: Option<Phase>,
-    phase_at: f64,
+    pub(super) phase_at: f64,
+    /// 入れ替わる前の案内と、いまの案内を出し始めた時刻。
+    pub(super) was: Option<Phase>,
+    pub(super) text_at: f64,
+    /// 案内が出終わっている。
+    pub(super) risen: bool,
+    pub(super) waves: Vec<Wave>,
+    /// 引っ込むところの番号と時刻。
+    sunk: Option<(String, f64)>,
     /// 映像が出る直前に見せていた待機画面を、薄くして消す。
     veil: Option<Phase>,
     /// 重ねた窓に出す物がある。
@@ -33,7 +38,29 @@ pub struct Overlay {
     /// 操作パネルの場所。
     pub deck_at: Option<Rect>,
     /// 映像から待機画面へ移るところ。
-    from_live: bool,
+    pub(super) from_live: bool,
+    /// 小さく重ねた映像の行き先と、それが変わった時刻。
+    seat: Option<Rect>,
+    /// 直前まで映像を出していた。
+    landing: bool,
+    seat_at: f64,
+    /// 隠した映像を戻すボタンの場所(画素)。
+    pocket: Option<Rect>,
+    /// 録画ボタンの場所(画素)。
+    pub rec_at: Option<Rect>,
+    /// 映像を隠した時刻。ボタンが受け止める動きに使う。
+    tucked: f64,
+    /// 静止画を撮った時刻。
+    flash: f64,
+    /// 下のバーに、前の絵で並べていた物。
+    cells: Vec<Id>,
+    /// 切れていた映像が戻った時刻。
+    back_at: [f64; 2],
+    away: [bool; 2],
+    /// 番号を求めている、別の端末の案内を出した時刻。
+    guest_at: f64,
+    guest: Option<String>,
+    found: Option<Hint>,
 }
 
 #[derive(Clone, Copy)]
@@ -51,42 +78,90 @@ impl Overlay {
             step: 0,
             step_at: 0.0,
             drag: None,
+            trail: vec![],
             press_at: None,
             phase: None,
             phase_at: 0.0,
+            was: None,
+            text_at: 0.0,
+            risen: true,
+            waves: vec![],
+            sunk: None,
             veil: None,
             visible: false,
             page_visible: true,
             deck_at: None,
             from_live: false,
+            seat: None,
+            landing: false,
+            seat_at: -1e9,
+            pocket: None,
+            rec_at: None,
+            tucked: -1e9,
+            flash: -1e9,
+            cells: vec![],
+            back_at: [-1e9; 2],
+            away: [false; 2],
+            guest_at: 0.0,
+            guest: None,
+            found: None,
         }
     }
 
     /// 待機画面は、窓の大きさに合わせて全体を拡大する。
-    pub fn zoom(m: &Model, (w, h): (f32, f32)) -> f32 {
-        if m.phase == Phase::Live {
-            1.0
-        } else {
-            (w / 1120.0).min(h / 630.0).clamp(1.0, 1.9)
-        }
+    pub fn fill((w, h): (f32, f32)) -> f32 {
+        (w / 1120.0).min(h / 630.0).clamp(1.0, 1.9)
+    }
+    /// 重ねた窓の拡大率。
+    pub fn zoom(m: &Model, size: (f32, f32)) -> f32 {
+        if m.phase == Phase::Live { 1.0 } else { Self::fill(size) }
+    }
+    /// 本体の窓の拡大率。待機画面が消え終わるまでは、待機画面に合わせる。
+    pub fn page_zoom(&self, m: &Model, size: (f32, f32)) -> f32 {
+        if m.phase == Phase::Live && self.veil.is_none() { 1.0 } else { Self::fill(size) }
     }
 
     /// 1 枚描く前に、場面と操作の状態を進める。
     pub fn begin(&mut self, ui: &Ui, m: &Model, now: f64) {
+        let wave = |at: f64, text: bool, from: f32, to: f32, ink: f32| Wave { at, text, from, to, ink };
         if self.phase.as_ref() != Some(&m.phase) {
-            if m.phase == Phase::Live && self.phase.is_some() {
-                self.veil = self.phase.clone();
+            let old = self.phase.replace(m.phase.clone());
+            self.from_live = old == Some(Phase::Live);
+            self.landing = self.from_live;
+            self.veil = old.clone().filter(|_| m.phase == Phase::Live);
+            self.was = old.clone().filter(|o| *o != Phase::Live && m.phase != Phase::Live);
+            if let Some(Phase::Pin(p)) = &old {
+                self.sunk = Some((p.clone(), now));
             }
-            if m.phase != Phase::Live {
-                self.veil = None;
+            self.risen = old.is_none() || self.from_live || m.phase == Phase::Live;
+            (self.phase_at, self.text_at) = (now, now);
+            match &m.phase {
+                Phase::Waiting => (self.step, self.step_at) = (0, now),
+                // 番号が立ち上がる所から広がる
+                Phase::Pin(_) if !ui.still => self.waves.push(wave(now + 180.0, true, 60.0, 520.0, 0.55)),
+                // 映像が立ち上がる足元から、水面全体へ
+                Phase::Live if self.veil.is_some() && !ui.still => {
+                    for i in 0..3 {
+                        self.waves.push(wave(now + 90.0 * i as f64, false, 60.0, 900.0, 0.75 - 0.2 * i as f32));
+                    }
+                }
+                _ => {}
             }
-            if m.phase == Phase::Waiting {
-                self.step = 0;
-                self.step_at = now;
+        }
+        if m.hint == Some(Hint::Found) && self.found != m.hint && !ui.still {
+            // 見つけられた。端末の足元に、波が 1 つ立つ
+            self.waves.push(wave(now, false, 40.0, 330.0, 0.6));
+        }
+        self.found = m.hint;
+        if m.pin != self.guest {
+            self.guest = m.pin.clone();
+            self.guest_at = now;
+        }
+        for i in 0..2 {
+            let on = m.feeds[i].as_ref().is_some_and(|f| f.away.is_some());
+            if std::mem::replace(&mut self.away[i], on) && !on {
+                self.back_at[i] = now;
             }
-            self.from_live = self.phase == Some(Phase::Live);
-            self.phase = Some(m.phase.clone());
-            self.phase_at = now;
         }
         let moved = ui.input.at != self.last_at;
         if (moved && ui.input.inside) || ui.input.pressed || ui.ring {
@@ -95,9 +170,14 @@ impl Overlay {
         self.last_at = ui.input.at;
     }
 
+    /// 待機画面を、映像の下に敷いている。
+    pub fn under(&self, m: &Model) -> bool {
+        m.phase != Phase::Live || self.veil.is_some() || self.phase.as_ref().is_some_and(|p| *p != m.phase)
+    }
+
     /// 本体の窓に、いま描く物があるか。ここに描いた物は、画面共有とスクリーンショットに写る。
     pub fn page_wanted(&self, m: &Model) -> bool {
-        m.phase != Phase::Live || self.veil.is_some() || m.stats && m.stats_shared
+        self.under(m) || m.stats && m.stats_shared
     }
 
     /// 本体の窓に描く物。次に描くべき時刻を返す(`None` は、何か起きるまで描かなくてよい)。
@@ -108,27 +188,27 @@ impl Overlay {
         ui.t = *paper;
         if m.phase == Phase::Live {
             if let Some(v) = self.veil.clone() {
-                let a = 1.0 - ((now - self.phase_at) as f32 / 320.0).clamp(0.0, 1.0);
-                if a > 0.0 && !ui.still {
-                    let e = a * a;
-                    ui.p.push_fade(e);
+                let a = if ui.still { 0.0 } else { 1.0 - motion::VEIL.after((now - self.phase_at) as f32) };
+                if a > 0.0 {
+                    ui.p.push_fade(a);
                     self.welcome(ui, m, &v);
-                    ui.p.pop_fade(e);
+                    ui.p.pop_fade(a);
                     ui.busy = true;
                     shown = true;
                 } else {
                     self.veil = None;
+                    self.waves.clear();
+                    ui.busy = true;
                 }
-            }
-            if m.stats && m.stats_shared {
+            } else if m.stats && m.stats_shared {
                 ui.t = OVER;
                 let w = ui.p.dips().0;
                 self.stats(ui, m, 0.0, w);
                 shown = true;
             }
         } else {
-            let a = ((now - self.phase_at) as f32 / 300.0).clamp(0.0, 1.0);
-            if self.from_live && a < 1.0 && !ui.still {
+            let a = if self.from_live && !ui.still { motion::VEIL.after((now - self.phase_at) as f32) } else { 1.0 };
+            if a < 1.0 {
                 ui.p.push_fade(a);
                 self.welcome(ui, m, &m.phase.clone());
                 ui.p.pop_fade(a);
@@ -143,8 +223,8 @@ impl Overlay {
                     self.step_at = now;
                     ui.busy = true;
                 }
-                let swipe = self.step % 3 == 0 && now < self.step_at + SWIPE && ui.p.dips().0 >= 760.0;
-                next = Some(if swipe { now + 33.0 } else { self.step_at + STEP });
+                let swipe = self.step % 3 == 0 && now < self.step_at + SWIPE && ui.p.dips().0 >= 440.0;
+                next = Some(if swipe { now + 16.0 } else { self.step_at + STEP });
             }
             shown = true;
         }
@@ -157,15 +237,41 @@ impl Overlay {
         let mut next: Option<f64> = None;
         let mut at = |t: f64| next = Some(next.map_or(t, |n: f64| n.min(t)));
         let mut shown = false;
-        ui.t = OVER;
         if m.phase == Phase::Live {
+            ui.t = OVER;
+            self.sunk = None;
             shown |= self.live(ui, m, deck, set, &mut at);
-        } else if let Phase::Pin(p) = &m.phase {
-            // 番号だけは、待機画面の上でも別の窓に描く
-            let (r, horizon) = Self::column(ui, m);
-            let paper = if m.dark { DARK } else { LIGHT };
-            self.digits(ui, p, r, horizon, paper.ink);
-            shown = true;
+        } else {
+            // 番号と端末の名前だけは、待機画面の上でも別の窓に描く
+            ui.t = if m.dark { DARK } else { LIGHT };
+            let s = scape(ui.p.dips(), m.pad);
+            let ink = ui.t.ink;
+            if let Phase::Pin(p) = &m.phase {
+                self.digits(ui, p, &s, ink, (ui.now - self.phase_at) as f32 - 120.0, 0.0);
+                shown = true;
+            } else if let Some((p, t)) = self.sunk.clone() {
+                let k = motion::LEAVE.after((ui.now - t) as f32);
+                if k < 1.0 && !ui.still {
+                    self.digits(ui, &p, &s, ink, 1e4, k);
+                    ui.busy = true;
+                    shown = true;
+                } else {
+                    self.sunk = None;
+                }
+            }
+            // 映像が端末へ戻り終わるまでは、上に重ねない
+            let wait = if self.landing && !ui.still { self.phase_at + 460.0 } else { 0.0 };
+            if ui.now < wait {
+                at(wait);
+            }
+            let on = m.phase == Phase::Waiting && m.recent.is_some() && s.form == Form::Wide && ui.now >= wait;
+            let k = id("recent");
+            if !ui.known(k) {
+                ui.preset(k, 0.0);
+            }
+            let a = ui.go(k, on as u8 as f32, if on { motion::ENTER } else { motion::LEAVE });
+            self.recent(ui, m, &s, a);
+            shown |= a > 0.0;
         }
         shown |= self.toasts(ui, m, &mut at);
         self.visible = shown;
@@ -180,323 +286,10 @@ impl Overlay {
         [next, ui.again].into_iter().flatten().reduce(f64::min)
     }
 
-    /// 案内の文字を置く場所と、水面の高さ。
-    fn column(ui: &Ui, _: &Model) -> (Rect, f32) {
-        let (w, h) = ui.p.dips();
-        let horizon = (h * 0.62).round();
-        if w >= 760.0 && h >= 460.0 {
-            let x = (w * 0.49).round();
-            (Rect::new(x, 0.0, (w - x - 56.0).min(600.0), h), horizon)
-        } else {
-            (Rect::new(24.0, 0.0, w - 48.0, h), horizon)
-        }
-    }
-
-    fn digits(&self, ui: &Ui, pin: &str, r: Rect, horizon: f32, c: Color) {
-        let f = Self::digit(r.w);
-        let y = horizon - f.line() - 8.0;
-        let step = f.size * 0.72;
-        for (i, d) in pin.chars().enumerate() {
-            ui.p.text(Rect::new(r.x - 4.0 + i as f32 * step, y, step + 20.0, f.line()), &d.to_string(), f, c);
-        }
-    }
-    fn digit(w: f32) -> Font {
-        Font::new(if w > 380.0 { 104.0 } else { 64.0 }).weight(600).tabular()
-    }
-
-    // ---- 待機、PIN、接続中 ----
-
-    fn welcome(&mut self, ui: &mut Ui, m: &Model, phase: &Phase) {
-        let (w, h) = ui.p.dips();
-        let t = ui.t;
-        let horizon = (h * 0.62).round();
-        ui.p.fill(Rect::new(0.0, 0.0, w, h), 0.0, t.paper);
-        ui.p.fill(Rect::new(0.0, horizon, w, h - horizon), 0.0, t.water);
-        let live = *phase == m.phase;
-        let wide = w >= 760.0 && h >= 460.0;
-        if wide {
-            // 端末は水際に立ち、下にその影が映る
-            let ph = (horizon - 74.0).min(330.0);
-            let pw = ph * 0.485;
-            let cx = w * 0.27;
-            let dev = Rect::new(cx - pw / 2.0, horizon - ph - 10.0, pw, ph);
-            let k = self.phone_state(ui, phase);
-            self.ripples(ui, phase, cx, horizon, pw);
-            self.phone(ui, m, dev, phase, k);
-            // 反射。水平線で折り返し、下へ行くほど消える
-            let my = horizon * 2.0;
-            ui.p.clip(Rect::new(0.0, horizon, w, h - horizon), || {
-                ui.p.transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: my });
-                ui.p.fade(0.38, || self.phone(ui, m, dev, phase, k));
-                ui.p.transform(Matrix3x2::identity());
-            });
-            ui.p.gradient(Rect::new(0.0, horizon, w, h - horizon), 0.0, t.water.a(0.15), t.water);
-            let (r, _) = Self::column(ui, m);
-            match phase {
-                Phase::Pin(p) => self.pin(ui, m, p, r, horizon),
-                Phase::Connecting(n) => self.connecting(ui, m, n, r, horizon),
-                _ => self.guide(ui, m, r, horizon, true),
-            }
-        } else {
-            let (r, _) = Self::column(ui, m);
-            match phase {
-                Phase::Pin(p) => self.pin(ui, m, p, r, horizon),
-                Phase::Connecting(n) => self.connecting(ui, m, n, r, horizon),
-                _ => self.guide(ui, m, r, horizon, h >= 420.0),
-            }
-        }
-        if live {
-            self.chrome(ui, m, w, true);
-        }
-    }
-
-    /// 水面の線。つながりかけている間だけ、端末の足元から波が広がる。
-    fn ripples(&mut self, ui: &mut Ui, phase: &Phase, cx: f32, y: f32, pw: f32) {
-        let t = ui.t;
-        let moving = matches!(phase, Phase::Connecting(_));
-        if !moving {
-            return;
-        }
-        for i in 0..3 {
-            let k = if ui.still { 0.25 + i as f32 * 0.25 } else { ((ui.now / 2600.0) as f32 + i as f32 / 3.0).fract() };
-            let r = pw * (0.5 + k * 1.3);
-            let a = (1.0 - k) * 0.55;
-            // 横から見た波なので、平たい楕円にする
-            ui.p.transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 0.16, M31: 0.0, M32: y * 0.84 });
-            ui.p.ring(cx, y, r, t.accent.a(a), 2.0);
-            ui.p.transform(Matrix3x2::identity());
-        }
-        // ゆっくり広がる波なので、毎秒 30 回で足りる。映像の始まりと重なるため、描く量を抑える
-        if !ui.still {
-            let t = ui.now + 33.0;
-            ui.again = Some(ui.again.map_or(t, |a| a.min(t)));
-        }
-    }
-
-    fn phone_state(&mut self, ui: &mut Ui, phase: &Phase) -> [f32; 3] {
-        let s = self.step % 3;
-        std::array::from_fn(|i| {
-            let on = matches!(phase, Phase::Waiting) && s == i as u32;
-            ui.ease(id(("phone", i)), on as u8 as f32, 320.0)
-        })
-    }
-
-    /// 端末の画面で、いま行う手順を見せる。
-    fn phone(&self, ui: &Ui, m: &Model, r: Rect, phase: &Phase, k: [f32; 3]) {
-        let (p, t) = (&ui.p, &ui.t);
-        let u = r.w / 160.0;
-        let rad = 25.0 * u;
-        let body = if t.dark { rgb(0x4A605C) } else { rgb(0x1D2B29) };
-        p.fill(r, rad, body);
-        let s = r.inset(5.0 * u);
-        let glass = if t.dark { rgb(0x1B2625) } else { rgb(0xFBFDFC) };
-        p.fill(s, rad - 5.0 * u, glass);
-        let on = |x: f32, y: f32, w: f32, h: f32| Rect::new(s.x + x * u, s.y + y * u, w * u, h * u);
-        let block = t.ink.a(if t.dark { 0.14 } else { 0.10 });
-        let island = on(52.0, 8.0, 46.0, 13.0);
-        if k[0] > 0.0 {
-            // 右上の端から下へなぞる
-            p.fade(k[0], || {
-                for y in 0..4 {
-                    for x in 0..4 {
-                        p.fill(on(15.0 + x as f32 * 32.0, 44.0 + y as f32 * 36.0, 23.0, 23.0), 6.0 * u, block);
-                    }
-                }
-                let sx = s.x + 124.0 * u;
-                let (y0, y1) = (s.y + 14.0 * u, s.y + 138.0 * u);
-                let go = if ui.still { 1.0 } else { (((ui.now - self.step_at) / SWIPE) as f32).clamp(0.0, 1.0) };
-                let e = 1.0 - (1.0 - go).powi(3);
-                let y = y0 + (y1 - y0) * e;
-                p.line((sx, y0), (sx, y), t.accent.a(0.35), 13.0 * u);
-                p.circle(sx, y, 11.0 * u, t.accent);
-                p.path(&[(sx - 4.0 * u, y - 2.0 * u), (sx, y + 2.5 * u), (sx + 4.0 * u, y - 2.0 * u)], false, None, Some((t.on_accent, 2.0 * u)));
-            });
-        }
-        if k[1] > 0.0 {
-            // コントロールセンター。「画面ミラーリング」だけを目立たせる
-            p.fade(k[1], || {
-                p.fill(on(14.0, 40.0, 58.0, 58.0), 15.0 * u, block);
-                p.fill(on(78.0, 40.0, 58.0, 58.0), 15.0 * u, block);
-                p.fill(on(14.0, 104.0, 26.0, 26.0), 13.0 * u, block);
-                p.fill(on(46.0, 104.0, 26.0, 26.0), 13.0 * u, block);
-                p.fill(on(78.0, 104.0, 26.0, 58.0), 11.0 * u, block);
-                p.fill(on(110.0, 104.0, 26.0, 58.0), 11.0 * u, block);
-                for i in 0..4 {
-                    p.fill(on(14.0 + 32.0 * i as f32, 168.0, 26.0, 26.0), 13.0 * u, block);
-                }
-                let b = on(14.0, 136.0, 58.0, 26.0);
-                p.fill(b, 13.0 * u, t.accent);
-                screens(p, b.x + b.w / 2.0, b.y + b.h / 2.0, 0.82 * u, t.on_accent, t.accent);
-            });
-        }
-        if k[2] > 0.0 {
-            // 一覧からこの受信名を選ぶ
-            p.fade(k[2], || {
-                let c = on(12.0, 84.0, 126.0, 118.0);
-                p.fill(c, 16.0 * u, block);
-                screens(p, c.x + c.w / 2.0, c.y + 22.0 * u, 0.9 * u, t.ink, glass);
-                let row = Rect::new(c.x + 8.0 * u, c.y + 44.0 * u, c.w - 16.0 * u, 28.0 * u);
-                p.fill(row, 9.0 * u, t.accent);
-                p.text(row.inset(5.0 * u), &m.name, Font::new(11.5 * u).weight(600).center(), t.on_accent);
-                p.fill(Rect::new(row.x + 9.0 * u, row.bottom() + 15.0 * u, 62.0 * u, 7.0 * u), 3.5 * u, block);
-            });
-        }
-        match phase {
-            Phase::Pin(_) => {
-                let c = on(12.0, 92.0, 126.0, 92.0);
-                p.fill(c, 16.0 * u, block);
-                p.fill(Rect::new(c.x + 28.0 * u, c.y + 16.0 * u, 70.0 * u, 7.0 * u), 3.5 * u, block);
-                for i in 0..4 {
-                    let b = Rect::new(c.x + (12.0 + 27.0 * i as f32) * u, c.y + 40.0 * u, 21.0 * u, 30.0 * u);
-                    p.fill(b, 6.0 * u, glass);
-                    p.stroke(b, 6.0 * u, if i == 0 { t.accent } else { t.line }, 1.5 * u);
-                }
-            }
-            Phase::Connecting(_) => {
-                screens(p, s.x + s.w / 2.0, s.y + s.h / 2.0, 1.9 * u, t.accent, glass);
-            }
-            _ => {}
-        }
-        p.fill(island, 6.5 * u, body);
-        p.fill(on(50.0, s.h / u - 8.0, 50.0, 3.0), 1.5 * u, t.ink.a(0.35));
-    }
-
-    fn guide(&mut self, ui: &mut Ui, m: &Model, r: Rect, horizon: f32, steps: bool) {
-        let t = ui.t;
-        let w = m.w;
-        // 名前は、端末の一覧で探す文字。いちばん大きく見せる
-        let mut size = 54.0;
-        while size > 26.0 && ui.p.measure(&m.name, Font::new(size).weight(600), 4000.0).0 > r.w {
-            size -= 2.0;
-        }
-        let f = Font::new(size).weight(600);
-        let base = if steps { horizon - 34.0 } else { r.h / 2.0 + f.line() / 2.0 };
-        let label = w.t("ミラーリング先の名前", "Look for this name");
-        ui.p.text(Rect::new(r.x + 2.0, base - f.line() - 30.0, r.w, 24.0), label, Font::new(14.0), t.soft);
-        ui.p.text(Rect::new(r.x, base - f.line(), r.w + 4.0, f.line()), &m.name, f, t.ink);
-        if !steps {
-            let s = w.t("「画面ミラーリング」で選ぶと映ります", "Choose it in Screen Mirroring");
-            ui.p.text(Rect::new(r.x + 2.0, base + 6.0, r.w, 24.0), s, Font::new(13.0), t.soft);
-            return;
-        }
-        let named = format!("{}{}{}", w.t("一覧から「", "Choose “"), m.name, w.t("」を選ぶ", "” from the list"));
-        let list = [
-            w.t("画面の右上から下へスワイプ", "Swipe down from the top-right corner"),
-            w.t("「画面ミラーリング」を押す", "Tap Screen Mirroring"),
-            named.as_str(),
-        ];
-        let room = r.h - horizon;
-        let lh = ((room - 66.0) / 3.0).clamp(26.0, 40.0);
-        let y0 = horizon + ((room - 52.0 - lh * 3.0) / 2.0).max(6.0);
-        for (i, s) in list.iter().enumerate() {
-            let q = Rect::new(r.x - 12.0, y0 + lh * i as f32, r.w + 24.0, lh);
-            if ui.over(&q) && self.step % 3 != i as u32 {
-                self.step = i as u32;
-                self.step_at = ui.now;
-            }
-            let on = ui.ease(id(("step", i)), (self.step % 3 == i as u32) as u8 as f32, 260.0);
-            let c = t.soft.mix(t.ink, on);
-            ui.p.text(Rect::new(r.x + 2.0, q.y, 20.0, lh), &(i + 1).to_string(), Font::new(15.0).weight(600).tabular(), t.soft.mix(t.accent, on));
-            ui.p.text(Rect::new(r.x + 28.0, q.y, r.w - 24.0, lh), s, Font::new(15.0).weight(if on > 0.5 { 600 } else { 400 }), c);
-        }
-        let y = r.h - 42.0;
-        let (g, c, s) = match (&m.problem, m.hint) {
-            (Some(p), _) => (
-                glyph::WARN,
-                t.danger,
-                match p {
-                    Problem::NoNetwork => w.t("ネットワークにつながっていません。Wi‑Fi か LAN につないでください", "No network. Connect to Wi‑Fi or LAN").to_string(),
-                    Problem::Port => w.t("受信を始められません。ほかの受信ソフトを終了してください", "Cannot start receiving. Close other AirPlay receivers").to_string(),
-                    Problem::Discovery => w.t("iPhone から見つけられない状態です。設定で接続先を選び直してください", "iPhone cannot find this PC. Choose the adapter in Settings").to_string(),
-                },
-            ),
-            (None, Some(h)) => (
-                glyph::WIFI,
-                t.accent,
-                match h {
-                    Hint::Found => w.t("端末がこの PC を見つけました。選んでも進まないときは、もう一度選んでください", "A device found this PC. If nothing happens, choose it again"),
-                    Hint::Reached => w.t("端末とつながりました。端末の操作か準備を待っています", "Reached a device. Waiting for it to continue"),
-                    Hint::Paired | Hint::Slow | Hint::Broken => w.t("番号を確認しました。端末がつなぎ直すのを待っています", "Code accepted. Waiting for the device to reconnect"),
-                }
-                .to_string(),
-            ),
-            (None, None) => (
-                glyph::WIFI,
-                t.soft,
-                match (m.network.as_str(), m.wired) {
-                    ("", _) => w.t("iPhone とこの PC を同じ Wi‑Fi につなぐ", "Keep iPhone and this PC on the same Wi‑Fi").to_string(),
-                    (_, true) => w.t("この PC は有線です。iPhone は同じルーターの Wi‑Fi へ", "This PC is wired. Join the same router’s Wi‑Fi on iPhone").to_string(),
-                    (n, false) => format!("{}{}{}", w.t("iPhone も「", "Join “"), n, w.t("」につなぐ", "” on iPhone too")),
-                },
-            ),
-        };
-        ui.p.icon(Rect::new(r.x, y, 18.0, 24.0), g, 14.0, c);
-        ui.p.text(Rect::new(r.x + 28.0, y, r.w - 24.0, 24.0), &s, Font::new(13.0), c);
-    }
-
-    fn pin(&mut self, ui: &mut Ui, m: &Model, pin: &str, r: Rect, horizon: f32) {
-        let t = ui.t;
-        let y = horizon - Self::digit(r.w).line() - 8.0;
-        ui.p.text(Rect::new(r.x + 2.0, y - 18.0, r.w, 24.0), m.w.t("iPhone に入力する番号", "Enter this code on iPhone"), Font::new(14.0), t.soft);
-        let s = if m.exposed {
-            // この PC では外せないので、写ることを知らせたうえで出す
-            self.digits(ui, pin, r, horizon, t.ink);
-            m.w.t("この番号は画面共有に写ります。共有中なら、いったん止めてください", "This code is visible to screen shares. Pause sharing first")
-        } else {
-            m.w.t("番号は、画面共有とスクリーンショットには写りません", "The code is hidden from screen shares and screenshots")
-        };
-        let next = m.w.t("この端末は次から番号なしでつながります", "This device won’t need a code next time");
-        let retry = m.w.t("入力欄が出ないときは、端末でもう一度選んでください。3分で待機に戻ります", "No prompt? Choose this PC again. The code expires in 3 minutes");
-        let y = Self::notes(ui, Rect::new(r.x + 2.0, horizon + 24.0, r.w, 0.0), &[if m.pin_each { "" } else { next }, retry, s]);
-        if ui.button("cancel-pin", Rect::new(r.x + 2.0, y + 16.0, 116.0, 36.0), m.w.t("キャンセル", "Cancel"), Look::Plain) {
-            self.cmds.push(Cmd::CancelPin);
-        }
-    }
-
-    /// 水面の下の案内。幅に入らないときは、まず文の切れ目で分ける。使った下端を返す。
-    fn notes(ui: &Ui, r: Rect, all: &[&str]) -> f32 {
-        let f = Font::new(14.0);
-        let mut y = r.y;
-        for s in all.iter().filter(|s| !s.is_empty()) {
-            let whole = ui.p.measure(s, f, 4000.0).0 <= r.w;
-            let s = if whole { s.to_string() } else { s.replace('。', "。\n").replace(". ", ".\n").replace("? ", "?\n") };
-            for q in s.lines() {
-                let n = (ui.p.measure(q, f.wrap(), r.w).1 / f.line()).round().max(1.0);
-                if n > 1.0 {
-                    ui.p.text(Rect::new(r.x, y + 2.0, r.w, n * f.line()), q, f.wrap(), ui.t.soft);
-                    y += n * f.line() + 4.0;
-                } else {
-                    ui.p.text(Rect::new(r.x, y, r.w, 24.0), q, f, ui.t.soft);
-                    y += 24.0;
-                }
-            }
-        }
-        y
-    }
-
-    fn connecting(&mut self, ui: &mut Ui, m: &Model, name: &str, r: Rect, horizon: f32) {
-        let t = ui.t;
-        let mut size = 44.0;
-        while size > 24.0 && ui.p.measure(name, Font::new(size).weight(600), 4000.0).0 > r.w {
-            size -= 2.0;
-        }
-        let f = Font::new(size).weight(600);
-        let y = horizon - 34.0 - f.line();
-        ui.p.text(Rect::new(r.x + 2.0, y - 30.0, r.w, 24.0), m.w.t("つないでいます", "Connecting"), Font::new(14.0), t.soft);
-        ui.p.text(Rect::new(r.x, y, r.w + 4.0, f.line()), name, f, t.ink);
-        let slow = m.hint == Some(Hint::Slow);
-        let broken = m.hint == Some(Hint::Broken);
-        let s = if broken { m.w.t("この PC では、届いた映像を復号できません", "This PC cannot decode the incoming video") } else if slow { m.w.t("映像がまだ届いていません。届かなければ自動で待機に戻ります", "No video yet. This returns to waiting if none arrives") } else { m.w.t("まもなく映ります", "Your screen will appear shortly") };
-        let more = if slow || broken {
-            if broken { m.w.t("設定の「映像」で「H.265 を使う」を切るか、別の GPU を選んでください", "In Settings → Video, turn off H.265 or choose another GPU") } else { m.w.t("戻ったら、端末の一覧からもう一度選んでください", "Then choose this PC again on the device") }
-        } else {
-            ""
-        };
-        Self::notes(ui, Rect::new(r.x + 2.0, horizon + 24.0, r.w, 0.0), &[s, more]);
-    }
+    // ---- 窓の操作 ----
 
     /// 窓の操作。待機中は常に、受信中は操作部と一緒に見せる。
-    fn chrome(&mut self, ui: &mut Ui, m: &Model, w: f32, page: bool) {
+    pub(super) fn chrome(&mut self, ui: &mut Ui, m: &Model, w: f32, page: bool) {
         let k = |a: Action| if m.key(a).is_empty() { String::new() } else { format!("  {}", m.key(a)) };
         let mut x = w - 8.0;
         let mut put = |ui: &mut Ui, key: &str, g: u16, tip: String, wide: f32| {
@@ -518,10 +311,6 @@ impl Overlay {
         if page {
             if put(ui, "settings", glyph::SETTINGS, m.w.t("設定", "Settings").to_string() + &k(Action::Settings), 40.0) {
                 self.cmds.push(Cmd::Do(Action::Settings));
-            }
-            if w > 420.0 {
-                let s = m.w.t("水鏡", receiver_core::brand::NAME);
-                ui.p.text(Rect::new(24.0, 8.0, 200.0, 32.0), s, Font::new(13.0).weight(600), ui.t.soft);
             }
         }
     }
@@ -546,15 +335,23 @@ impl Overlay {
         if on && !hold {
             at(self.last_move + if ui.ring { 6000.0 } else { hide } + 1.0);
         }
-        let a = ui.ease(id("bar"), on as u8 as f32, if on { 120.0 } else { 220.0 });
+        let a = ui.go(id("bar"), on as u8 as f32, if on { motion::ENTER } else { motion::LEAVE });
 
         // 副画面の枠と操作
+        let seat = m.feeds[1].as_ref().and_then(|f| f.rect);
+        if seat != self.seat {
+            self.seat = seat;
+            self.seat_at = if self.drag.is_some() { -1e9 } else { ui.now };
+        }
         if a > 0.0 && m.arrange == ArrangeKey::Wipe && m.two() && !m.wipe.hidden {
             if let Some(px) = m.feeds[1].as_ref().and_then(|f| f.rect) {
                 let r = Rect::new(px.x / scale, px.y / scale, px.w / scale, px.h / scale);
-                ui.p.push_fade(a);
+                // 映像が着くまでは、枠だけを先に出さない
+                let k = if ui.still || !set.video_motion || self.drag.is_some() { 1.0 } else { motion::ENTER.after((ui.now - self.seat_at - 300.0) as f32) };
+                ui.busy |= k < 1.0;
+                ui.p.push_fade(a * k);
                 self.wipe(ui, m, r, (w * scale, h * scale));
-                ui.p.pop_fade(a);
+                ui.p.pop_fade(a * k);
             }
         }
         if let Some(q) = m.panel.and_then(|i| m.feeds[i].as_ref()?.rect).filter(|_| m.two() && deck_w < w && a > 0.0) {
@@ -563,12 +360,27 @@ impl Overlay {
         }
         for i in 0..2 {
             let Some(f) = m.feeds[i].as_ref() else { continue };
-            let a = ui.ease(id(("away", i)), f.away.is_some() as u8 as f32, 260.0);
-            if let Some(q) = f.rect.filter(|_| a > 0.0) {
+            let a = ui.go(id(("away", i)), f.away.is_some() as u8 as f32, motion::ENTER);
+            let Some(q) = f.rect.map(|q| Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale)) else { continue };
+            if a > 0.0 {
                 shown = true;
                 ui.p.push_fade(a);
-                self.away(ui, m, f.away.unwrap_or(0.0), Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale));
+                self.away(ui, m, i, f.away.unwrap_or(0.0), q, a);
                 ui.p.pop_fade(a);
+            }
+            // 戻った。水面が晴れるように、輪が 1 つ広がって消える
+            let k = motion::RIPPLE.after((ui.now - self.back_at[i]) as f32 * 1.4);
+            if k < 1.0 && !ui.still {
+                (shown, ui.busy) = (true, true);
+                let (cx, cy) = (q.x + q.w / 2.0, self.foot(q, h) - 20.0);
+                ui.p.clip(q, || {
+                    for j in 0..2 {
+                        let k = (k - 0.12 * j as f32).max(0.0) / (1.0 - 0.12 * j as f32);
+                        if k > 0.0 {
+                            ui.p.ring(cx, cy, 20.0 + q.w.max(q.h) * 0.75 * k, ui.t.accent.a((1.0 - k) * 0.55), 2.0 + 4.0 * k);
+                        }
+                    }
+                });
             }
         }
         if let Some(p) = &m.pin {
@@ -581,17 +393,32 @@ impl Overlay {
         }
         if a > 0.0 {
             shown = true;
+            // 下のバーは下から、窓のボタンは上から寄る。どちらの端の物かが分かる
+            let low = if on { (1.0 - ui.go(id("bar-y"), 1.0, motion::RISE)) * 14.0 } else { ui.go(id("bar-y"), 0.0, motion::LEAVE); 0.0 };
             ui.p.push_fade(a);
             let bw = if m.full || m.frameless { 0.0 } else if w > 420.0 { 120.0 } else { 80.0 };
             if bw > 0.0 && (deck_w == 0.0 || left && deck_w < w) {
-                let r = Rect::new(w - bw - 12.0, 4.0, bw + 8.0, 40.0);
-                ui.p.fill(r, 10.0, ui.t.paper);
+                ui.p.push_shift(0.0, -low * 0.5);
+                ui.float(Rect::new(w - bw - 14.0, 2.0, bw + 12.0, 44.0));
                 self.chrome(ui, m, w, false);
+                ui.p.pop_pose();
             }
             if deck_w < w {
+                ui.p.push_shift(0.0, low);
                 self.bar(ui, m, vx0, w - deck_w, h);
+                ui.p.pop_pose();
             }
             ui.p.pop_fade(a);
+        } else {
+            self.cells.clear();
+        }
+        // 撮った瞬間に、映像の上だけを短く明るくする
+        let k = motion::FLASH.after((ui.now - self.flash) as f32);
+        if k < 1.0 {
+            (shown, ui.busy) = (true, true);
+            for q in m.feeds.iter().flatten().filter_map(|f| f.rect) {
+                ui.p.fill(Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale), 0.0, Color(1.0, 1.0, 1.0, (1.0 - k) * if ui.still { 0.12 } else { 0.30 }));
+            }
         }
         if m.deck {
             shown = true;
@@ -625,43 +452,75 @@ impl Overlay {
         shown
     }
 
-    /// 切れた映像の上に出す案内。こちらからはつなげないので、端末ですることだけを書く。
-    fn away(&self, ui: &Ui, m: &Model, secs: f32, r: Rect) {
-        let f = Font::new(14.0).weight(600);
+    /// 映像の下端で、案内を置ける高さ。下のバーには重ねない。
+    fn foot(&self, r: Rect, h: f32) -> f32 {
+        let low = (h - 78.0).min(r.bottom() - 14.0);
+        if low < r.y + 60.0 { r.bottom() - 8.0 } else { low }
+    }
+
+    /// 切れた映像の下端に出す案内。こちらからはつなげないので、端末ですることだけを書く。
+    fn away(&self, ui: &mut Ui, m: &Model, i: usize, secs: f32, r: Rect, a: f32) {
+        let f = Font::new(13.0).weight(600);
         let g = Font::new(12.5);
-        let room = r.w - 24.0;
-        let fits = |s: &str, f: Font| ui.p.measure(s, f, 2000.0).0 + 32.0 <= room;
+        let wide = |ui: &Ui, s: &str, f: Font| ui.p.measure(s, f, 2000.0).0;
         let head = m.w.t("つなぎ直しを待っています", "Waiting to reconnect");
-        let head = if fits(head, f) { head } else { m.w.t("接続待ち", "Waiting") };
+        let room = r.w - 16.0;
+        let head = if wide(ui, head, f) + 50.0 <= room { head } else { m.w.t("接続待ち", "Waiting") };
         let how = m.w.t("端末の「画面ミラーリング」から選ぶと続きます", "Choose this PC in Screen Mirroring to resume");
-        let how = Some(how).filter(|s| secs >= 5.0 && fits(s, g));
-        let w = ui.p.measure(head, f, 2000.0).0.max(how.map_or(0.0, |s| ui.p.measure(s, g, 2000.0).0)) + 32.0;
-        let h = if how.is_some() { 62.0 } else { 40.0 };
-        let q = Rect::new((r.x + (r.w - w) / 2.0).round(), (r.y + (r.h - h) / 2.0).round(), w.ceil(), h);
-        ui.p.fill(q, 12.0, ui.t.paper);
-        ui.p.text(Rect::new(q.x, q.y + if how.is_some() { 8.0 } else { 0.0 }, q.w, if how.is_some() { 24.0 } else { h }), head, f.center(), ui.t.ink);
-        if let Some(s) = how {
-            ui.p.text(Rect::new(q.x, q.y + 32.0, q.w, 22.0), s, g.center(), ui.t.soft);
+        let (hw, gw) = (wide(ui, head, f), wide(ui, how, g));
+        // 広ければ 1 行に続け、狭ければ 2 行にする。どちらも入らなければ、見出しだけにする
+        let row = hw + gw + 72.0 <= room;
+        let two = !row && gw + 50.0 <= room;
+        let k = ui.go(id(("away-how", i)), (secs >= 5.0 && (row || two)) as u8 as f32, motion::PLACE).clamp(0.0, 1.0);
+        let w = hw + 48.0 + if row { (gw + 18.0) * k } else if two { (gw - hw).max(0.0) * k } else { 0.0 };
+        let h = 36.0 + if two { 22.0 * k } else { 0.0 };
+        let q = Rect::new(r.x + (r.w - w) / 2.0, self.foot(r, ui.p.dips().1) - h + (1.0 - a) * 8.0, w, h);
+        ui.p.fill(q, FLOAT, ui.t.paper);
+        ui.p.stroke(q, FLOAT, ui.t.line, 1.0);
+        ui.p.clip(q, || {
+            // 待っている間は、小さな点がゆっくり明滅する
+            let on = if ui.still { 1.0 } else { 0.5 + 0.5 * ((ui.now / 1000.0 * std::f64::consts::PI).cos() as f32) };
+            ui.p.circle(q.x + 18.0, q.y + 18.0, 3.5, ui.t.accent.a(0.35 + 0.65 * on));
+            ui.p.text(Rect::new(q.x + 32.0, q.y, hw + 4.0, 36.0), head, f, ui.t.ink);
+            if k > 0.0 {
+                let c = ui.t.soft.a(k);
+                let at = if row { Rect::new(q.x + 32.0 + hw + 18.0, q.y, gw + 4.0, 36.0) } else { Rect::new(q.x + 32.0, q.y + 29.0, gw + 4.0, 22.0) };
+                ui.p.text(at, how, g, c);
+            }
+        });
+        if !ui.still {
+            let n = ui.now + 66.0;
+            ui.again = Some(ui.again.map_or(n, |a: f64| a.min(n)));
         }
     }
 
     /// 映している間に、別の端末が番号を求めたとき。
     fn guest(&mut self, ui: &mut Ui, m: &Model, pin: &str, x0: f32, w: f32) {
+        let age = (ui.now - self.guest_at) as f32;
+        let (a, y) = if ui.still { (1.0, 0.0) } else { (motion::ENTER.after(age), (1.0 - motion::RISE.after(age)) * -14.0) };
+        ui.busy |= !ui.still && age < 1200.0;
         let bw = 300.0f32.min(w - 24.0);
-        let r = Rect::new(x0 + ((w - bw) / 2.0).round(), 60.0, bw, 160.0);
-        ui.p.shadow(r, 14.0, 12.0, 0.3);
-        ui.p.fill(r, 14.0, rgb(0x16201F));
+        let r = Rect::new(x0 + ((w - bw) / 2.0).round(), 60.0 + y, bw, 164.0);
+        ui.p.push_fade(a);
+        ui.p.shadow(r, FLOAT, 12.0, 0.3);
+        ui.p.fill(r, FLOAT, rgb(0x16201F));
+        ui.p.stroke(r, FLOAT, ui.t.line, 1.0);
         if ui.input.pressed && ui.over(&r) {
             self.press_at = None;
         }
-        ui.p.text(Rect::new(r.x + 20.0, r.y + 12.0, bw - 40.0, 24.0), m.w.t("つなぐ端末に入力する番号", "Enter this code on the new device"), Font::new(13.0), ui.t.soft);
+        ui.p.text(Rect::new(r.x + 20.0, r.y + 14.0, bw - 40.0, 24.0), m.w.t("つなぐ端末に入力する番号", "Enter this code on the new device"), Font::new(13.0), ui.t.soft);
         let f = Font::new(56.0).weight(600).tabular();
-        for (i, c) in pin.chars().enumerate() {
-            ui.p.text(Rect::new(r.x + 18.0 + i as f32 * 42.0, r.y + 34.0, 60.0, f.line()), &c.to_string(), f, ui.t.ink);
-        }
-        if ui.button("cancel-guest", Rect::new(r.x + 20.0, r.y + 114.0, 104.0, 32.0), m.w.t("キャンセル", "Cancel"), Look::Plain) {
+        let line = r.y + 108.0;
+        ui.p.clip(Rect::new(r.x, r.y + 34.0, r.w, line - r.y - 34.0), || {
+            for (i, c) in pin.chars().enumerate() {
+                let k = if ui.still { 1.0 } else { motion::RISE.after(age - 80.0 - motion::BEAT * i as f32) };
+                ui.p.text(Rect::new(r.x + 18.0 + i as f32 * 42.0, r.y + 32.0 + (1.0 - k) * 60.0, 60.0, f.line()), &c.to_string(), f, ui.t.ink);
+            }
+        });
+        if ui.button("cancel-guest", Rect::new(r.x + 20.0, r.y + 116.0, 104.0, 32.0), m.w.t("キャンセル", "Cancel"), Look::Plain) {
             self.cmds.push(Cmd::CancelPin);
         }
+        ui.p.pop_fade(a);
     }
 
     /// 映像の何もない所を押したまま動かしたら、窓を動かす。
@@ -704,7 +563,7 @@ impl Overlay {
         if !list.contains(&Item::Deck) {
             list.push(Item::Deck);
         }
-        let room = w - 24.0 - 16.0 - chip_w;
+        let room = w - 24.0 - PAD * 2.0 - chip_w;
         let all = list.iter().map(|i| wide(*i)).sum::<f32>() <= room;
         // 狭い窓では、大事なものから順に残す。入りきらない操作は「その他」にまとめ、画面から行えない操作を作らない
         let rank = |i: Item| match i {
@@ -723,30 +582,62 @@ impl Overlay {
         let keep: Vec<Item> = order.into_iter().filter(|i| { let ok = wide(*i) <= left; if ok { left -= wide(*i); } ok }).collect();
         let rest: Vec<Item> = list.iter().copied().filter(|i| !keep.contains(i) && *i != Item::Volume).collect();
         list.retain(|i| keep.contains(i));
-        let total = 16.0 + chip_w + list.iter().map(|i| wide(*i)).sum::<f32>() + if rest.is_empty() { 0.0 } else { 40.0 };
-        let r = Rect::new(x0 + ((w - total) / 2.0).round(), h - 64.0, total, 48.0);
-        ui.p.fill(r, 14.0, ui.t.paper);
-        ui.p.stroke(r, 14.0, ui.t.line, 1.0);
+        let total = PAD * 2.0 + chip_w + list.iter().map(|i| wide(*i)).sum::<f32>() + if rest.is_empty() { 0.0 } else { 40.0 };
+        // 幅も並びも、いまの場所から動かす。増えた物は濃くなりながら入る
+        let mid = x0 + w / 2.0;
+        let fresh = self.cells.is_empty();
+        let old = std::mem::take(&mut self.cells);
+        let tw = ui.go(id("bar-w"), total, motion::SHUFFLE);
+        if fresh {
+            ui.preset(id("bar-w"), total);
+        }
+        let tw = if fresh { total } else { tw };
+        let r = Rect::new((mid - tw / 2.0).round(), h - 64.0, tw.round(), 48.0);
+        ui.float(r);
         if ui.input.pressed && ui.over(&r) {
             // 部品の隙間を押しても、窓は動かさない
             self.press_at = None;
         }
-        let mut x = r.x + 8.0;
-        let mut cell = |cw: f32| {
-            let q = Rect::new(x, r.y + 6.0, cw, 36.0);
+        let mut x = PAD - total / 2.0;
+        let cells = &mut self.cells;
+        let mut cell = |ui: &mut Ui, key: Id, cw: f32| {
+            let (kx, ka) = (id((key, "x")), id((key, "a")));
+            cells.push(key);
+            if fresh || !old.contains(&key) {
+                ui.preset(kx, x);
+                ui.preset(ka, if fresh { 1.0 } else { 0.0 });
+            }
+            let at = ui.go(kx, x, motion::SHUFFLE);
+            let a = ui.go(ka, 1.0, motion::ENTER);
             x += cw;
-            q
+            (Rect::new((mid + at).round(), r.y + PAD, cw, 36.0), a)
         };
+        self.pocket = None;
         if let Some(s) = &unseen {
-            let q = cell(chip_w);
-            if ui.icon_button("unseen", Rect::new(q.x + 2.0, q.y, q.w - 4.0, q.h), 0, &(words.t("隠している映像を画面に戻す", "Bring the hidden screen back").to_string() + &k(Action::HideWipe)), true) {
+            let (q, a) = cell(ui, id("unseen"), chip_w);
+            let q = Rect::new(q.x + 2.0, q.y, q.w - 4.0, q.h);
+            self.pocket = Some(Rect::new(q.x * ui.p.scale, q.y * ui.p.scale, q.w * ui.p.scale, q.h * ui.p.scale));
+            // 隠した映像が入ってくる頃に、ボタンが受け止めて少し弾む
+            let since = ui.now - self.tucked;
+            let hit = (230.0..300.0).contains(&since);
+            if since < 300.0 {
+                ui.busy = true;
+            }
+            let bump = ui.go(id("catch"), hit as u8 as f32, if hit { motion::PRESS } else { motion::RELEASE });
+            ui.p.push_fade(a);
+            ui.p.push_scale((q.x + q.w / 2.0, q.y + q.h / 2.0), if ui.still { 1.0 } else { 1.0 + 0.07 * bump });
+            if ui.icon_button("unseen", q, 0, &(words.t("隠している映像を画面に戻す", "Bring the hidden screen back").to_string() + &k(Action::HideWipe)), true) {
                 self.cmds.push(Cmd::ShowSub);
             }
-            ui.p.icon(Rect::new(q.x + 10.0, q.y, 18.0, q.h), glyph::SHOW, 15.0, ui.t.accent);
-            ui.p.text(Rect::new(q.x + 34.0, q.y, q.w - 40.0, q.h), s, chip, ui.t.ink);
+            ui.p.icon(Rect::new(q.x + 8.0, q.y, 18.0, q.h), glyph::SHOW, 15.0, ui.t.accent);
+            ui.p.text(Rect::new(q.x + 32.0, q.y, q.w - 38.0, q.h), s, chip, ui.t.ink);
+            ui.p.pop_pose();
+            ui.p.pop_fade(a);
         }
+        self.rec_at = None;
         for i in list {
-            let q = cell(wide(i));
+            let (q, a) = cell(ui, id(("cell", i as u32)), wide(i));
+            ui.p.push_fade(a);
             let tip = Self::item_tip(m, i) + &item_action(i).map_or(String::new(), k);
             match i {
                 Item::Volume => {
@@ -778,17 +669,19 @@ impl Overlay {
                     }
                 }
                 Item::Record => {
+                    // 録画を始めると、点が四角(止める印)に変わりながら、横に時間が開く
+                    let k = ui.go(id("rec-open"), m.rec.is_some() as u8 as f32, motion::SELECT);
+                    let kt = ui.go(id("rec-time"), m.rec.is_some() as u8 as f32, motion::ENTER);
+                    let q = Rect::new(q.x, q.y, 40.0 + 52.0 * k.clamp(0.0, 1.0), q.h);
                     if ui.icon_button("rec", q, 0, &tip, false) {
                         self.cmds.push(Cmd::Do(Action::Record));
                     }
-                    match m.rec {
-                        None => draw_item(ui, i, q, ui.t.ink),
-                        Some(rec) => {
-                            let (cx, cy) = (q.x + 20.0, q.y + q.h / 2.0);
-                            ui.p.fill(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), 2.5, rgb(0xF0565B).a(if rec.paused { 0.5 } else { 1.0 }));
-                            let s = if rec.waiting { words.t("準備中", "Ready…").to_string() } else { clock(rec.secs) };
-                            ui.p.text(Rect::new(q.x + 34.0, q.y, q.w - 38.0, q.h), &s, Font::new(13.0).weight(600).tabular(), if rec.paused { ui.t.soft } else { ui.t.ink });
-                        }
+                    let (cx, cy) = (q.x + 20.0, q.y + q.h / 2.0);
+                    self.rec_at = Some(Rect::new((cx - 6.0) * ui.p.scale, (cy - 6.0) * ui.p.scale, 12.0 * ui.p.scale, 12.0 * ui.p.scale));
+                    super::deck::rec_mark(ui, cx, cy, k, m.rec.is_some_and(|r| r.paused));
+                    if let Some(rec) = m.rec {
+                        let s = if rec.waiting { words.t("準備中", "Ready…").to_string() } else { clock(rec.secs) };
+                        ui.p.text(Rect::new(q.x + 34.0, q.y, 54.0, q.h), &s, Font::new(13.0).weight(600).tabular(), if rec.paused { ui.t.soft } else { ui.t.ink }.a(kt));
                     }
                 }
                 _ => {
@@ -810,6 +703,7 @@ impl Overlay {
                     }
                 }
             }
+            ui.p.pop_fade(a);
         }
         if !rest.is_empty() {
             let mut list: Vec<(String, Cmd)> = vec![];
@@ -824,7 +718,8 @@ impl Overlay {
                 }
             }
             let names: Vec<String> = list.iter().map(|l| l.0.clone()).collect();
-            if let Some(i) = ui.menu("more", cell(40.0), glyph::MORE, words.t("その他", "More"), &names) {
+            let q = cell(ui, id("cell-more"), 40.0).0;
+            if let Some(i) = ui.menu("more", q, glyph::MORE, words.t("その他", "More"), &names) {
                 self.cmds.extend(list.into_iter().nth(i).map(|l| l.1));
             }
         }
@@ -834,8 +729,8 @@ impl Overlay {
             let (long, short) = (words.t("端末から音が届いていません。鳴るはずの場面なら、つなぎ直すと戻ります", "No sound from the device. If there should be some, reconnect"), words.t("音が届いていません", "No sound"));
             let s = if ui.p.measure(long, f, 2000.0).0 + 64.0 <= w { long } else { short };
             let bw = (ui.p.measure(s, f, 2000.0).0 + 44.0).ceil();
-            let q = Rect::new(x0 + ((w - bw) / 2.0).round(), r.y - 38.0, bw, 30.0);
-            ui.p.fill(q, 10.0, ui.t.paper);
+            let q = Rect::new(x0 + ((w - bw) / 2.0).round(), r.y - 40.0, bw, 32.0);
+            ui.float(q);
             ui.p.icon(Rect::new(q.x + 10.0, q.y, 16.0, q.h), glyph::MUTE, 13.0, ui.t.accent);
             ui.p.text(Rect::new(q.x + 32.0, q.y, bw - 36.0, q.h), s, f, ui.t.ink);
         }
@@ -861,11 +756,11 @@ impl Overlay {
         let scale = ui.p.scale;
         let over = ui.over(&Rect::new(r.x - 8.0, r.y - 8.0, r.w + 16.0, r.h + 16.0));
         let moving = matches!(self.drag, Some(Drag::Wipe { .. } | Drag::WipeSize { .. }));
-        let a = ui.ease(id("wipe"), (over || moving) as u8 as f32, 120.0);
+        let a = ui.go(id("wipe"), (over || moving) as u8 as f32, motion::TINT);
         let (ax, ay) = ui.input.at;
         // 角から大きさ、内側から位置
         let corners = [(r.x, r.y, 1.0, 1.0), (r.right(), r.y, 0.0, 1.0), (r.x, r.bottom(), 1.0, 0.0), (r.right(), r.bottom(), 0.0, 0.0)];
-        let near = corners.iter().position(|c| (c.0 - ax).abs() < 12.0 && (c.1 - ay).abs() < 12.0);
+        let near_at = corners.iter().position(|c| (c.0 - ax).abs() < 12.0 && (c.1 - ay).abs() < 12.0);
         let mut buttons = vec![];
         // 狭いときは、ほかの場所からも行える操作から省く
         let shown: &[&str] = match ((r.w - 14.0) / 34.0) as i32 {
@@ -875,11 +770,11 @@ impl Overlay {
             _ => &["mute", "swap", "camera", "crop", "hide"],
         };
         if r.w > 96.0 && r.h > 60.0 {
-            let bw = shown.len() as f32 * 34.0 + 6.0;
-            buttons.push(Rect::new(r.x + (r.w - bw) / 2.0, r.y + 8.0, bw, 36.0));
+            let bw = shown.len() as f32 * 34.0 + PAD * 2.0;
+            buttons.push(Rect::new(r.x + (r.w - bw) / 2.0, r.y + 8.0, bw, 30.0 + PAD * 2.0));
         }
         let on_buttons = buttons.iter().any(|b| ui.over(b));
-        if let Some(i) = near.filter(|_| over && !on_buttons) {
+        if let Some(i) = near_at.filter(|_| over && !on_buttons) {
             ui.cursor = if i == 0 || i == 3 { Cursor::SizeNWSE } else { Cursor::SizeNESW };
             if ui.input.pressed {
                 let c = corners[i];
@@ -892,12 +787,15 @@ impl Overlay {
             ui.cursor = Cursor::Move;
             if ui.input.pressed {
                 self.drag = Some(Drag::Wipe { dx: ax - r.x, dy: ay - r.y });
+                self.trail.clear();
                 ui.active = id("wipe-drag");
             }
         }
         match self.drag {
             Some(Drag::Wipe { dx, dy }) => {
                 ui.cursor = Cursor::Move;
+                self.trail.retain(|t| ui.now - t.0 < 90.0);
+                self.trail.push((ui.now, (ax, ay)));
                 let w = wipe_at(cw, ch, r.w, r.h, &m.wipe, (ax - dx) * scale, (ay - dy) * scale);
                 if w != m.wipe {
                     self.cmds.push(Cmd::Wipe(w));
@@ -918,20 +816,36 @@ impl Overlay {
             _ => {}
         }
         if moving && !ui.input.down {
-            self.drag = None;
-            self.cmds.push(Cmd::WipeDone);
+            let v = match (self.drag.take(), self.trail.first()) {
+                (Some(Drag::Wipe { .. }), Some((t, p))) if ui.now - t > 8.0 => [(ax - p.0) * scale, (ay - p.1) * scale].map(|d| d / ((ui.now - t) / 1000.0) as f32),
+                _ => [0.0; 2],
+            };
+            self.cmds.push(Cmd::WipeDone(v));
+        }
+        // 吸い付く所に近づいたら、収まる場所を輪郭で見せる
+        let aim = m.wipe.snapped();
+        let near = matches!(self.drag, Some(Drag::Wipe { .. })) && (aim.x, aim.y) != (m.wipe.x, m.wipe.y);
+        let g = ui.go(id("aim"), near as u8 as f32, motion::HOVER);
+        if near {
+            let size = |i: usize| m.feeds[i].as_ref().map(|f| f.view.size(f.size.0 as f32, f.size.1 as f32));
+            if let Some(q) = receiver_core::layout::compose(cw, ch, receiver_core::layout::Arrange::Wipe, size(0), size(1), &aim).1 {
+                let q = Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale);
+                ui.p.stroke(q, crate::stage::wipe_radius(&q), Color(0.0, 0.0, 0.0, 0.35 * g), 4.0);
+                ui.p.stroke(q, crate::stage::wipe_radius(&q), ui.t.accent.a(g), 2.0);
+            }
         }
         if a > 0.0 {
             ui.p.stroke(r, crate::stage::wipe_radius(&Rect::new(0.0, 0.0, r.w * scale, r.h * scale)) / scale, ui.t.accent.a(a), 2.0);
-            for c in corners {
-                ui.p.circle(c.0, c.1, 5.5 * a, ui.t.accent);
-                ui.p.circle(c.0, c.1, 3.0 * a, ui.t.on_accent);
+            for (i, c) in corners.iter().enumerate() {
+                let h = ui.go(id(("corner", i)), (near_at == Some(i)) as u8 as f32, motion::PRESS);
+                ui.p.circle(c.0, c.1, (5.5 + 1.5 * h) * a, ui.t.accent);
+                ui.p.circle(c.0, c.1, (3.0 - 1.0 * h) * a, ui.t.on_accent);
             }
             if let Some(b) = buttons.first().filter(|_| !moving) {
                 ui.p.push_fade(a);
-                ui.p.fill(*b, 10.0, ui.t.paper);
+                ui.float(*b);
                 let f = m.feeds[1].as_ref().unwrap();
-                let q = |i: usize| Rect::new(b.x + 3.0 + 34.0 * i as f32, b.y + 3.0, 34.0, 30.0);
+                let q = |i: usize| Rect::new(b.x + PAD + 34.0 * i as f32, b.y + PAD, 34.0, 30.0);
                 let k = |a: Action| if m.key(a).is_empty() { String::new() } else { format!("  {}", m.key(a)) };
                 for (i, n) in shown.iter().enumerate() {
                     let (g, s, on, c) = match *n {
@@ -987,7 +901,8 @@ impl Overlay {
         let (top, foot) = (if right && w > 180.0 { 56.0 } else { 12.0 }, if w < 1180.0 { 76.0 } else { 12.0 });
         let y = if low { h - bh - foot } else { top }.min(h - bh - 12.0).max(12.0);
         let r = Rect::new(if right { x0 + w - bw - 12.0 } else { x0 + 12.0 }, y, bw, bh);
-        ui.p.fill(r, 10.0, ui.t.paper);
+        ui.p.fill(r, FLOAT, ui.t.paper);
+        ui.p.stroke(r, FLOAT, ui.t.line, 1.0);
         let (pad, label) = (14.0 * k, 96.0 * k);
         let n = rows.len();
         let col = (bw - pad * 2.0 - label) / n as f32;
@@ -1013,6 +928,7 @@ impl Overlay {
 
     fn toasts(&mut self, ui: &mut Ui, m: &Model, at: &mut impl FnMut(f64)) -> bool {
         let (w, _) = ui.p.dips();
+        let scale = ui.p.scale;
         // 開いているパネルに重ねない
         let (x0, w) = match self.deck_at.filter(|d| m.deck && m.phase == Phase::Live && d.w < w) {
             Some(d) => (if d.x == 0.0 { d.w } else { 0.0 }, w - d.w),
@@ -1021,52 +937,134 @@ impl Overlay {
         let mut y = if m.phase == Phase::Live { 12.0 } else { 52.0 };
         let mut any = false;
         ui.t = OVER;
+        let mut flying: Vec<(Rect, f32, f32, Option<std::sync::Arc<crate::gfx::Target>>)> = vec![];
         for t in &m.toasts {
             let left = t.until - ui.now;
             if left > 220.0 {
                 at(t.until - 220.0);
             }
             let k = id(("toast", t.id));
-            if !ui.known(k) {
+            let (kp, kw, kf) = (id((k, "p")), id((k, "w")), id((k, "f")));
+            let new = !ui.known(k);
+            if new {
                 ui.preset(k, 0.0);
+                ui.preset(kp, 0.0);
+                ui.preset(kf, 0.0);
             }
-            let a = ui.ease(k, (left > 220.0) as u8 as f32, 160.0);
+            let stay = left > 220.0;
+            let a = ui.go(k, stay as u8 as f32, if stay { motion::ENTER } else { motion::LEAVE });
             if a <= 0.0 {
                 continue;
             }
             any = true;
+            let rise = ui.go(kp, 1.0, motion::RISE);
             let f = Font::new(13.0).weight(500);
+            // 撮った絵は、縦横の比を保って左に添える
+            let shot = t.pic.as_ref().map(|p| {
+                let k = (76.0 / p.w as f32).min(44.0 / p.h as f32);
+                (p.w as f32 * k, p.h as f32 * k)
+            });
+            let lead = shot.map_or(42.0, |s| s.0 + PAD + 14.0);
             let bw = t.action.as_ref().map_or(0.0, |b| ui.p.measure(&b.0, f, 300.0).0 + 28.0);
-            let tw = ui.p.measure(&t.text, f, 2000.0).0.min(w - 24.0 - 58.0 - bw);
-            let bw_all = tw + 58.0 + bw;
+            let tw = ui.p.measure(&t.text, f, 2000.0).0.min(w - 40.0 - lead - bw);
+            let full = tw + lead + 16.0 + bw;
             // 収まらない文は折り返す
             let long = ui.p.measure(&t.text, f, 2000.0).0 > tw;
-            let h = if long { (ui.p.measure(&t.text, f.wrap(), tw).1.min(f.line() * 4.0) + 22.0).ceil().max(42.0) } else { 42.0 };
-            let r = Rect::new(x0 + ((w - bw_all) / 2.0).round(), y - (1.0 - a) * 10.0, bw_all, h);
-            ui.p.push_fade(a);
-            ui.p.shadow(r, 12.0, 10.0, 0.22);
-            ui.p.fill(r, 12.0, rgb(0x16201F));
-            let (g, c) = match t.tone {
-                Tone::Good => (glyph::CHECK, ui.t.accent),
-                Tone::Info => (0xE946, ui.t.soft),
-                Tone::Bad => (glyph::WARN, ui.t.danger),
-            };
-            ui.p.icon(Rect::new(r.x + 14.0, r.y, 18.0, r.h), g, 14.0, c);
-            if long {
-                ui.p.text(Rect::new(r.x + 42.0, r.y + 11.0, tw, r.h - 22.0), &t.text, f.wrap(), ui.t.ink);
-            } else {
-                ui.p.text(Rect::new(r.x + 42.0, r.y, tw + 4.0, r.h), &t.text, f, ui.t.ink);
+            let h1 = if shot.is_some() { 44.0 + PAD * 2.0 } else { 44.0 };
+            let th = if long { (ui.p.measure(&t.text, f.wrap(), tw).1.min(f.line() * 4.0) + 22.0).ceil().max(h1) } else { h1 };
+            if new {
+                ui.preset(kw, full);
             }
+            let now_w = ui.go(kw, full, motion::SHUFFLE);
+            let r = Rect::new((x0 + (w - now_w) / 2.0).round(), y - (1.0 - rise) * 18.0, now_w.round(), th);
+            ui.p.push_fade(a);
+            ui.p.shadow(r, FLOAT, 10.0, 0.24);
+            ui.p.fill(r, FLOAT, rgb(0x16201F));
+            ui.p.stroke(r, FLOAT, ui.t.line, 1.0);
+            // 起きた場所から、通知の中の自分の場所へ移る
+            let fly = if t.from.is_some() && !ui.still { ui.go(kf, 1.0, motion::FLY) } else { 1.0 };
+            let slot = match shot {
+                Some(s) => Rect::new(r.x + PAD, r.y + (r.h - s.1) / 2.0, s.0, s.1),
+                None => Rect::new(r.x + 17.0, r.y + r.h / 2.0 - 6.0, 12.0, 12.0),
+            };
+            let from = t.from.map(|q| Rect::new(q.x / scale, q.y / scale, q.w / scale, q.h / scale));
+            if let Some(from) = from.filter(|_| fly < 0.999) {
+                flying.push((from.lerp(&slot, fly), if stay { 1.0 } else { a }, if t.pic.is_some() { ROUND * fly } else { 6.0 }, t.pic.clone()));
+            } else if let Some(p) = &t.pic {
+                ui.p.picture(p, slot, ROUND);
+                ui.p.stroke(slot, ROUND, Color(1.0, 1.0, 1.0, 0.16), 1.0);
+            } else if t.busy {
+                let (cx, cy) = (slot.x + 6.0, slot.y + 6.0);
+                let on = if ui.still { 1.0 } else { 0.5 + 0.5 * ((ui.now / 420.0).cos() as f32) };
+                ui.p.circle(cx, cy, 6.0, REC.a(0.45 + 0.55 * on));
+                if !ui.still {
+                    at(ui.now + 40.0);
+                }
+            } else {
+                let (g, c) = match t.tone {
+                    Tone::Good => (glyph::CHECK, ui.t.accent),
+                    Tone::Info => (0xE946, ui.t.soft),
+                    Tone::Bad => (glyph::WARN, ui.t.danger),
+                };
+                ui.p.icon(Rect::new(r.x + 14.0, r.y, 18.0, r.h), g, 14.0, c);
+            }
+            ui.p.push_clip(r);
+            let tx = r.x + lead;
+            if long {
+                ui.p.text(Rect::new(tx, r.y + (th - ui.p.measure(&t.text, f.wrap(), tw).1.min(f.line() * 4.0)) / 2.0, tw, r.h - 22.0), &t.text, f.wrap(), ui.t.ink);
+            } else {
+                ui.p.text(Rect::new(tx, r.y, tw + 4.0, r.h), &t.text, f, ui.t.ink);
+            }
+            ui.p.pop_clip();
             if let Some((s, c)) = &t.action {
-                let q = Rect::new(r.right() - bw - 6.0, r.y + ((h - 32.0) / 2.0).round(), bw, 32.0);
+                // 幅が広がるのに合わせて、文の後ろから出る
+                let at = lead + tw + 16.0;
+                let q = Rect::new(r.x + (at - PAD).round(), r.y + ((th - 32.0) / 2.0).round(), bw, 32.0);
+                let k = ((now_w - at) / bw).clamp(0.0, 1.0).powi(2);
+                ui.p.push_fade(k);
                 if ui.button(("toast-b", t.id), q, s, Look::Quiet) {
                     self.cmds.push(c.clone());
                 }
+                ui.p.pop_fade(k);
             }
             ui.p.pop_fade(a);
-            y += (h + 8.0) * a;
+            y += (th + 8.0) * a;
+        }
+        for (r, a, radius, pic) in flying {
+            match pic {
+                Some(p) => {
+                    ui.p.push_fade(a);
+                    ui.p.shadow(r, radius, 12.0, 0.30);
+                    ui.p.picture(&p, r, radius);
+                    ui.p.stroke(r, radius, Color(1.0, 1.0, 1.0, 0.16), 1.0);
+                    ui.p.pop_fade(a);
+                }
+                None => ui.p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, 6.0, REC),
+            }
         }
         any
+    }
+
+    /// 隠した映像が入る場所(画素)。ボタンがまだ出ていなければ、バーの真ん中にする。
+    pub fn pocket(&self, m: &Model, dpi: f32) -> Rect {
+        self.pocket.filter(|_| m.unseen().is_some()).unwrap_or_else(|| {
+            let (w, h) = (m.view.0, m.view.1);
+            Rect::new(w / 2.0 - 60.0 * dpi, h - 58.0 * dpi, 120.0 * dpi, 36.0 * dpi)
+        })
+    }
+    /// 映像を隠した。入っていく先のボタンを見せる。
+    pub fn tuck(&mut self, now: f64) {
+        self.tucked = now;
+        self.last_move = now;
+    }
+    /// 静止画を撮った。
+    pub fn flash(&mut self, now: f64) {
+        self.flash = now;
+    }
+
+    /// 小さく重ねた映像をつかんでいるか。
+    pub fn holding(&self) -> bool {
+        matches!(self.drag, Some(Drag::Wipe { .. }))
     }
 
     /// 指に付いて動いている最中か。
@@ -1281,7 +1279,7 @@ fn shift(c: [f32; 4], edges: u8, d: (f32, f32)) -> [f32; 4] {
 }
 
 /// 「画面ミラーリング」の印。四角が 2 枚重なった形。
-fn screens(p: &Painter, x: f32, y: f32, u: f32, c: Color, back: Color) {
+pub(super) fn screens(p: &Painter, x: f32, y: f32, u: f32, c: Color, back: Color) {
     let a = Rect::new(x - 11.0 * u, y - 8.0 * u, 16.0 * u, 11.0 * u);
     let b = Rect::new(x - 5.0 * u, y - 3.0 * u, 16.0 * u, 11.0 * u);
     p.stroke(a, 3.0 * u, c, 1.8 * u);

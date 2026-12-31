@@ -262,6 +262,17 @@ pub struct Layer<'a> {
     pub finish: Finish,
     /// 重ねるぼかした絵と、その濃さ。
     pub soft: Option<(&'a Target, f32)>,
+    pub case: Option<Case>,
+}
+
+/// 映像を囲む、端末の形。
+#[derive(Clone, Copy, Debug)]
+pub struct Case {
+    pub edge: f32,
+    pub body: [f32; 3],
+    pub glass: [f32; 3],
+    /// ガラスの上に出す映像の濃さ。
+    pub pic: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -429,8 +440,9 @@ impl Compositor {
         }
     }
 
-    /// 背景を塗り、`layers` を下から順に重ねる。最後に、画面の部品の絵 `over` を載せる。
-    pub fn draw(&self, gpu: &Gpu, rtv: &ID3D11RenderTargetView, w: f32, h: f32, back: &Backdrop, layers: &[Layer], over: Option<&Target>) {
+    /// 背景を塗り、`layers` を下から順に重ねる。画面の部品の絵 `ui` は最後に載せるが、`under` なら映像の下に敷く。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, gpu: &Gpu, rtv: &ID3D11RenderTargetView, w: f32, h: f32, back: &Backdrop, layers: &[Layer], ui: Option<&Target>, under: bool) {
         let _g = gpu.draw.lock().unwrap();
         let c = &gpu.ctx;
         unsafe {
@@ -464,6 +476,14 @@ impl Compositor {
                     c.PSSetShader(&self.ps, None);
                 }
             }
+            let page = |on: bool| {
+                if let Some(t) = ui.filter(|_| on) {
+                    c.PSSetShader(&self.flat, None);
+                    self.draw_one(c, &full(), &[Some(t.srv.clone())]);
+                    c.PSSetShader(&self.ps, None);
+                }
+            };
+            page(under);
             for l in layers.iter().filter(|l| l.rect.w > 0.0 && l.rect.h > 0.0 && l.alpha > 0.0) {
                 let s = l.finish.style.shadow;
                 if s > 0.0 {
@@ -474,19 +494,25 @@ impl Compositor {
                     self.draw_one(c, &k, &[]);
                     c.PSSetShader(&self.ps, None);
                 }
-                let k = Self::constants(l, w, h);
+                let mut k = Self::constants(l, w, h);
+                if let Some(q) = l.case {
+                    // 映像の下に、ひと回り大きい枠とガラスを敷く
+                    for (grow, [r, g, b]) in [(q.edge, q.body), (0.0, q.glass)] {
+                        let rect = l.rect.inset(-grow);
+                        let k = Constants { rect: clip_rect(&rect, w, h), shape: [rect.w, rect.h, (l.radius + grow).max(0.02), l.alpha], edge: [r, g, b, 1e6], ..k };
+                        self.draw_one(c, &k, &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
+                    }
+                    k.shape[3] *= q.pic;
+                }
                 self.draw_one(c, &k, &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
                 if let Some((t, a)) = l.soft.filter(|s| s.1 > 0.0) {
                     c.PSSetShader(&self.soft, None);
-                    let k = Constants { shape: [l.rect.w, l.rect.h, l.radius, l.alpha * a], mode: [0.0, 0.5, 0.0, 0.0], ..k };
+                    let k = Constants { shape: [l.rect.w, l.rect.h, l.radius, k.shape[3] * a], mode: [0.0, 0.5, 0.0, 0.0], ..k };
                     self.draw_one(c, &k, &[Some(t.srv.clone())]);
                     c.PSSetShader(&self.ps, None);
                 }
             }
-            if let Some(t) = over {
-                c.PSSetShader(&self.flat, None);
-                self.draw_one(c, &full(), &[Some(t.srv.clone())]);
-            }
+            page(!under);
             c.PSSetShaderResources(0, Some(&[None, None]));
             c.OMSetRenderTargets(Some(&[None]), None);
         }
@@ -503,7 +529,7 @@ impl Compositor {
         let c = &gpu.ctx;
         unsafe {
             self.begin(c, &a.rtv, w, h);
-            let l = Layer { frame, view, rect: Rect::new(0.0, 0.0, w, h), radius: 0.0, alpha: 1.0, finish: Finish::default(), soft: None };
+            let l = Layer { frame, view, rect: Rect::new(0.0, 0.0, w, h), radius: 0.0, alpha: 1.0, finish: Finish::default(), soft: None, case: None };
             self.draw_one(c, &Self::constants(&l, w, h), &[Some(frame.y.clone()), Some(frame.c.clone())]);
             for (from, to, dx, dy) in [(&a, &b, 1.0 / w, 0.0), (&b, &a, 0.0, 1.0 / h)] {
                 c.PSSetShaderResources(0, Some(&[None, None]));
@@ -523,7 +549,7 @@ impl Compositor {
         let (sw, sh) = l.view.size(l.frame.info.width as f32, l.frame.info.height as f32);
         let s = (w / sw).max(h / sh);
         let r = Rect::new((w - sw * s) / 2.0, (h - sh * s) / 2.0, sw * s, sh * s);
-        let l = Layer { frame: l.frame, view: l.view, rect: r, radius: 0.0, alpha: 1.0, finish: Finish::default(), soft: None };
+        let l = Layer { frame: l.frame, view: l.view, rect: r, radius: 0.0, alpha: 1.0, finish: Finish::default(), soft: None, case: None };
         self.begin(c, &self.small[0].rtv, w, h);
         self.draw_one(c, &Self::constants(&l, w, h), &[Some(l.frame.y.clone()), Some(l.frame.c.clone())]);
         c.PSSetShaderResources(0, Some(&[None, None]));

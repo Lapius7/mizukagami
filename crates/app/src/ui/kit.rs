@@ -2,6 +2,7 @@
 
 use super::paint::*;
 use receiver_core::layout::Rect;
+use receiver_core::motion::{self, Move, Value};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -79,6 +80,13 @@ pub const OVER: Palette = Palette {
     tint: Color(0.47, 0.82, 0.76, 0.20),
     ..DARK
 };
+
+/// 角丸の決まり。浮かせる板は 14、内側に 6 の余白を取り、中の部品は 8 にする。角の中心が揃う。
+pub const FLOAT: f32 = 14.0;
+pub const PAD: f32 = 6.0;
+pub const ROUND: f32 = 8.0;
+/// その場で描く印の、線の太さ。印の書体の太さに合わせる。
+pub const PEN: f32 = 1.3;
 
 pub mod glyph {
     pub const VOLUME: u16 = 0xE767;
@@ -168,9 +176,14 @@ pub enum Cursor {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Look {
+    /// いちばん勧める操作。塗る。
     Primary,
+    /// ふつうの操作。縁だけ。
     Plain,
+    /// 軽い操作。文字だけ。
     Quiet,
+    /// 取り返しの付かない操作。
+    Danger,
     /// いまは使えない。
     Off,
 }
@@ -209,7 +222,7 @@ impl Range {
 }
 
 struct Anim {
-    now: f32,
+    v: Value,
     seen: u64,
 }
 
@@ -243,7 +256,11 @@ pub struct Ui {
     pub still: bool,
     tip: Option<Tip>,
     tip_wanted: Option<Tip>,
+    /// 手がかりを最後に見せた時刻。続けて隣を指したら、待たせない。
+    tip_seen: f64,
     pub popup: Option<Popup>,
+    /// 閉じるところ。
+    closing: Option<Popup>,
     pub popup_result: Option<(Id, usize)>,
     /// 上に重なるものがあるとき、下の部品は反応させない。
     pub blocked: Option<Rect>,
@@ -341,7 +358,9 @@ impl Ui {
             still: false,
             tip: None,
             tip_wanted: None,
+            tip_seen: -1e9,
             popup: None,
+            closing: None,
             popup_result: None,
             blocked: None,
             again: None,
@@ -362,7 +381,8 @@ impl Ui {
     }
 
     pub fn begin(&mut self, now: f64) {
-        self.dt = ((now - self.now) as f32).clamp(1.0, 34.0);
+        // 止まっていた後の最初の 1 枚で、いきなり進めない
+        self.dt = ((now - self.now) as f32).clamp(1.0, if self.busy { 50.0 } else { 6.0 });
         self.now = now;
         self.frame += 1;
         self.busy = false;
@@ -438,35 +458,54 @@ impl Ui {
         self.last_order.clone()
     }
 
-    /// 目標へ滑らかに近づく値。`ms` はおおよその長さ。
-    pub fn ease(&mut self, k: Id, to: f32, ms: f32) -> f32 {
+    /// 目標へ、決めた動き方で近づく値。
+    pub fn go(&mut self, k: Id, to: f32, m: Move) -> f32 {
         let (dt, frame, still) = (self.dt, self.frame, self.still);
-        let a = self.anims.entry(k).or_insert(Anim { now: to, seen: frame });
-        if frame - a.seen > 1 && a.seen != frame {
-            // しばらく描いていなかった。途中から再開せず、目標に合わせる
-            if frame - a.seen > 30 {
-                a.now = to;
-            }
+        let a = self.anims.entry(k).or_insert(Anim { v: Value::at(to), seen: frame });
+        // しばらく描いていなかった。途中から再開せず、目標に合わせる
+        if frame.saturating_sub(a.seen) > 30 {
+            a.v.set(to);
         }
+        let first = a.seen != frame || frame <= 1;
         a.seen = frame;
-        if still {
-            a.now = to;
-        } else {
-            a.now += (to - a.now) * (1.0 - (-dt * 4.0 / ms).exp());
-            if (a.now - to).abs() < 0.004 {
-                a.now = to;
-            } else {
-                self.busy = true;
-            }
+        match if still { m.calm() } else { Some(m) } {
+            // 1 枚の中で 2 度聞かれても、1 度だけ進める
+            Some(m) => self.busy |= a.v.step(to, m, if first { dt } else { 0.0 }, 0.004),
+            None => a.v.set(to),
         }
-        a.now
+        a.v.now
+    }
+    /// 押し込み。0 で離れ、1 で押し切っている。
+    pub fn dip(&mut self, k: Id, down: bool) -> f32 {
+        self.go(id((k, "dip")), down as u8 as f32, if down { motion::PRESS } else { motion::RELEASE })
+    }
+    /// 押した部品を、少しだけ縮めて描く。`release` と組で使う。
+    pub fn squeeze(&mut self, k: Id, r: Rect, down: bool) -> bool {
+        let d = self.dip(k, down);
+        let on = d.abs() > 0.001 && !self.still;
+        if on {
+            let s = 1.0 - d * (3.2 / r.w.max(r.h)).min(0.075);
+            self.p.push_scale((r.x + r.w / 2.0, r.y + r.h / 2.0), s);
+        }
+        on
+    }
+    pub fn release(&self, on: bool) {
+        if on {
+            self.p.pop_pose();
+        }
+    }
+    /// 映像や画面の上に浮かせる板。
+    pub fn float(&self, r: Rect) {
+        self.p.shadow(r, FLOAT, 9.0, 0.22);
+        self.p.fill(r, FLOAT, self.t.paper);
+        self.p.stroke(r, FLOAT, self.t.line, 1.0);
     }
     pub fn known(&self, k: Id) -> bool {
         self.anims.contains_key(&k)
     }
     /// 次に描き始めるときの値を決めておく。
     pub fn preset(&mut self, k: Id, v: f32) {
-        self.anims.insert(k, Anim { now: v, seen: self.frame });
+        self.anims.insert(k, Anim { v: Value::at(v), seen: self.frame });
     }
 
     pub fn over(&self, r: &Rect) -> bool {
@@ -527,27 +566,37 @@ impl Ui {
     fn draw_tip(&mut self) {
         self.tip = self.tip_wanted.take();
         let Some(t) = &self.tip else { return };
+        let (k, at, text, up) = (t.id, t.at, t.text.clone(), t.up);
         let wait = 450.0 - (self.now - t.since as f64);
-        if wait > 0.0 {
+        if wait > 0.0 && self.now - self.tip_seen > 320.0 {
             let n = self.now + wait;
             self.again = Some(self.again.map_or(n, |a| a.min(n)));
             return;
         }
+        let quick = self.now - self.tip_seen <= 320.0;
+        self.tip_seen = self.now;
+        let a = id((k, "tip"));
+        if !self.known(a) || self.anims[&a].seen + 1 < self.frame {
+            self.preset(a, if quick { 1.0 } else { 0.0 });
+        }
+        let a = self.go(a, 1.0, motion::ENTER);
         let f = Font::new(12.0);
-        let (w, _) = self.p.measure(&t.text, f, 400.0);
+        let (w, _) = self.p.measure(&text, f, 400.0);
         let (pw, ph) = self.p.dips();
-        let w = w + 18.0;
-        let y = if t.up { t.at.y - 36.0 } else { t.at.bottom() + 8.0 };
-        let r = Rect::new((t.at.x + (t.at.w - w) / 2.0).clamp(6.0, (pw - w - 6.0).max(6.0)), y.clamp(4.0, ph - 32.0), w, 28.0);
-        self.p.shadow(r, 6.0, 8.0, 0.25);
+        let w = w + 20.0;
+        let y = if up { at.y - 38.0 + (1.0 - a) * 4.0 } else { at.bottom() + 8.0 - (1.0 - a) * 4.0 };
+        let r = Rect::new((at.x + (at.w - w) / 2.0).clamp(6.0, (pw - w - 6.0).max(6.0)), y.clamp(4.0, ph - 32.0), w, 28.0);
+        self.p.push_fade(a);
+        self.p.shadow(r, ROUND, 8.0, 0.25);
         let (bg, fg) = if self.t.dark { (rgb(0xE8EFED), rgb(0x14201F)) } else { (rgb(0x14201F), rgb(0xF3F6F5)) };
-        self.p.fill(r, 6.0, bg);
-        self.p.text(r, &t.text, f.center(), fg);
+        self.p.fill(r, ROUND, bg);
+        self.p.text(r, &text, f.center(), fg);
+        self.p.pop_fade(a);
     }
 
     fn tone(&mut self, k: Id, over: bool, down: bool, base: Color) -> Color {
-        let h = self.ease(id((k, "h")), over as u8 as f32, 110.0);
-        let d = self.ease(id((k, "d")), down as u8 as f32, 60.0);
+        let h = self.go(id((k, "h")), over as u8 as f32, motion::HOVER);
+        let d = self.go(id((k, "d")), down as u8 as f32, motion::PRESS);
         base.mix(self.t.hover, h).mix(self.t.press, d)
     }
 
@@ -558,25 +607,35 @@ impl Ui {
     pub fn icon_label(&mut self, key: impl Hash, r: Rect, glyph: u16, label: &str, look: Look) -> bool {
         let k = id(key);
         let (over, down, hit) = self.press(k, r);
-        let (base, ink) = match look {
-            Look::Primary => (self.t.accent, self.t.on_accent),
-            Look::Plain => (self.t.control, self.t.ink),
-            Look::Quiet => (self.t.hover.a(0.0), self.t.ink),
-            Look::Off => (self.t.control.a(0.5), self.t.soft.a(0.55)),
+        let over = over && look != Look::Off;
+        let h = self.go(id((k, "h")), over as u8 as f32, motion::HOVER);
+        let on = self.squeeze(k, r, down && look != Look::Off);
+        let t = self.t;
+        // 濃い板の上では縁が浮くので、面で見せる
+        let flat = t == OVER;
+        let ink = match look {
+            Look::Primary => t.on_accent,
+            Look::Off => t.soft.a(0.6),
+            Look::Danger => t.danger,
+            _ => t.ink,
         };
-        let bg = if look == Look::Primary {
-            let h = self.ease(id((k, "h")), over as u8 as f32, 110.0);
-            let d = self.ease(id((k, "d")), down as u8 as f32, 60.0);
-            base.mix(self.t.ink, 0.10 * h + 0.10 * d)
-        } else if look == Look::Off {
-            base
-        } else {
-            self.tone(k, over, down, base)
-        };
-        if look == Look::Off && over {
+        match look {
+            Look::Primary => self.p.fill(r, ROUND, t.accent.mix(t.ink, 0.12 * h)),
+            Look::Quiet => self.p.fill(r, ROUND, t.hover.a(h)),
+            Look::Off => self.p.stroke(r, ROUND, t.line.a(0.7), 1.0),
+            _ if flat => self.p.fill(r, ROUND, t.control.mix(t.hover, h)),
+            Look::Plain => {
+                self.p.fill(r, ROUND, t.panel.mix(t.control, 0.8 * h));
+                self.p.stroke(r, ROUND, t.line.mix(t.ink, 0.10 + 0.12 * h), 1.0);
+            }
+            Look::Danger => {
+                self.p.fill(r, ROUND, t.danger.a(0.10 * h));
+                self.p.stroke(r, ROUND, t.danger.a(0.45 + 0.3 * h), 1.0);
+            }
+        }
+        if look == Look::Off && self.over(&r) {
             self.cursor = Cursor::Arrow;
         }
-        self.p.fill(r, 8.0, bg);
         let f = Font::new(13.5).weight(if look == Look::Primary { 600 } else { 500 });
         if glyph != 0 {
             let w = self.p.measure(label, f, r.w).0;
@@ -586,7 +645,8 @@ impl Ui {
         } else {
             self.p.text(r.inset(4.0), label, f.center(), ink);
         }
-        self.focus_ring(k, r, 8.0);
+        self.release(on);
+        self.focus_ring(k, r, ROUND);
         hit
     }
 
@@ -600,13 +660,15 @@ impl Ui {
 
     fn icon_button_id(&mut self, k: Id, r: Rect, glyph: u16, size: f32, tip: &str, on: bool) -> bool {
         let (over, down, hit) = self.press(k, r);
-        let o = self.ease(id((k, "o")), on as u8 as f32, 120.0);
+        let o = self.go(id((k, "o")), on as u8 as f32, motion::TINT);
         let base = self.t.hover.a(0.0).mix(self.t.tint, o);
         let bg = self.tone(k, over, down, base);
-        self.p.fill(r, 8.0, bg);
+        let s = self.squeeze(k, r, down);
+        self.p.fill(r, ROUND, bg);
         let c = self.t.ink.mix(self.t.accent, o);
         self.p.icon(r, glyph, size, c);
-        self.focus_ring(k, r, 8.0);
+        self.release(s);
+        self.focus_ring(k, r, ROUND);
         self.tip(k, r, tip, self.t == OVER && r.y > 60.0);
         hit
     }
@@ -615,16 +677,17 @@ impl Ui {
         let k = id(key);
         let (over, down, hit) = self.press(k, r);
         let s = Rect::new(r.right() - 42.0, r.y + (r.h - 24.0) / 2.0, 42.0, 24.0);
-        let v = self.ease(id((k, "v")), on as u8 as f32, 140.0);
+        let v = self.go(id((k, "v")), on as u8 as f32, motion::SELECT);
         let off = self.tone(k, over, down, self.t.control);
-        self.p.fill(s, 12.0, off.mix(self.t.accent, v));
-        if v < 1.0 {
-            self.p.stroke(s, 12.0, self.t.soft.a((1.0 - v) * 0.7), 1.5);
+        let c = self.go(id((k, "c")), on as u8 as f32, motion::TINT);
+        self.p.fill(s, 12.0, off.mix(self.t.accent, c));
+        if c < 1.0 {
+            self.p.stroke(s, 12.0, self.t.soft.a((1.0 - c) * 0.7), 1.5);
         }
-        let d = self.ease(id((k, "w")), down as u8 as f32, 90.0);
-        let (w, h) = (16.0 + 3.0 * d, 16.0);
-        let x = s.x + 4.0 + (s.w - 8.0 - w) * v;
-        self.p.fill(Rect::new(x, s.y + 4.0, w, h), 8.0, self.t.soft.mix(self.t.on_accent, v));
+        let d = self.go(id((k, "w")), down as u8 as f32, motion::PRESS);
+        let (w, h) = (16.0 + 4.0 * d, 16.0);
+        let x = s.x + 4.0 + (s.w - 8.0 - w) * v.clamp(-0.08, 1.08);
+        self.p.fill(Rect::new(x, s.y + 4.0, w, h), 8.0, self.t.soft.mix(self.t.on_accent, c));
         self.focus_ring(k, s, 12.0);
         hit
     }
@@ -737,20 +800,31 @@ impl Ui {
             }
         }
         let v = new.unwrap_or(v);
-        let h = self.ease(id((k, "h")), (over || self.active == k) as u8 as f32, 110.0);
+        let h = self.go(id((k, "h")), (over || self.active == k) as u8 as f32, motion::HOVER);
         let y = r.y + r.h / 2.0;
-        let (x, d) = (pos(v), pos(g.def));
+        let at = self.glide(k, (pos(v) - r.x) / r.w);
+        let (x, d) = (r.x + at * r.w, pos(g.def));
         self.p.fill(Rect::new(r.x + pad, y - 2.0, wide, 4.0), 2.0, self.t.press);
         let from = if g.lo < 0.0 { d } else { r.x + pad };
         self.p.fill(Rect::new(x.min(from), y - 2.0, (x - from).abs(), 4.0), 2.0, self.t.accent);
         if g.lo < 0.0 {
             self.p.fill(Rect::new(d - 1.0, y - 5.0, 2.0, 10.0), 1.0, self.t.soft);
         }
-        self.p.circle(x, y, 6.5 + h * 1.5, self.t.accent);
+        let grip = self.dip(k, self.active == k && self.input.down);
+        self.p.circle(x, y, 6.5 + h * 1.0 + grip * 1.5, self.t.accent);
         if self.focus == k && self.ring {
             self.p.ring(x, y, 11.0, self.t.focus, 2.0);
         }
         new
+    }
+
+    /// つまみの場所。指で動かしている間は遅れず、ほかの方法で変わったときは滑る。
+    fn glide(&mut self, k: Id, to: f32) -> f32 {
+        let a = id((k, "at"));
+        if self.active == k && self.known(a) && (self.anims[&a].v.now - to).abs() < 0.02 {
+            self.preset(a, to);
+        }
+        self.go(a, to, if self.active == k { motion::PRESS } else { motion::SELECT })
     }
 
     /// 文字を入力しているところか。操作のキーを、文字として使う。
@@ -762,11 +836,14 @@ impl Ui {
     pub fn tile(&mut self, key: impl Hash, r: Rect, on: bool, tip: &str) -> bool {
         let k = id(key);
         let (over, down, hit) = self.press(k, r);
-        let o = self.ease(id((k, "o")), on as u8 as f32, 120.0);
-        let bg = self.tone(k, over, down, self.t.control.mix(self.t.tint, o));
-        self.p.fill(r, 8.0, bg);
+        let o = self.go(id((k, "o")), on as u8 as f32, motion::TINT);
+        let bg = self.tone(k, over, down, self.t.control.a(0.55).mix(self.t.tint, o));
+        // 中に描く絵まで縮めると細部が揺れるので、面だけを押し込む
+        let d = if self.still { 0.0 } else { self.dip(k, down) * 1.5 };
+        let q = r.inset(d);
+        self.p.fill(q, ROUND, bg);
         if o > 0.0 {
-            self.p.stroke(r, 8.0, self.t.accent.a(o), 2.0);
+            self.p.stroke(q, ROUND, self.t.accent.a(o), 2.0);
         }
         self.focus_ring(k, r, 8.0);
         self.tip(k, r, tip, false);
@@ -802,12 +879,14 @@ impl Ui {
             }
         }
         let v = new.unwrap_or(v);
-        let h = self.ease(id((k, "h")), (over || self.active == k) as u8 as f32, 110.0);
+        let h = self.go(id((k, "h")), (over || self.active == k) as u8 as f32, motion::HOVER);
         let y = r.y + r.h / 2.0;
-        let x = r.x + pad + (r.w - pad * 2.0) * v;
+        let at = self.glide(k, v);
+        let x = r.x + pad + (r.w - pad * 2.0) * at.clamp(0.0, 1.0);
         self.p.fill(Rect::new(r.x + pad, y - 2.0, r.w - pad * 2.0, 4.0), 2.0, self.t.press);
         self.p.fill(Rect::new(r.x + pad, y - 2.0, x - r.x - pad, 4.0), 2.0, self.t.accent);
-        self.p.circle(x, y, 6.5 + h * 1.5, self.t.accent);
+        let grip = self.dip(k, self.active == k && self.input.down);
+        self.p.circle(x, y, 6.5 + h * 1.0 + grip * 1.5, self.t.accent);
         if self.focus == k && self.ring {
             self.p.ring(x, y, 11.0, self.t.focus, 2.0);
         }
@@ -820,8 +899,9 @@ impl Ui {
         self.p.fill(r, 8.0, self.t.control);
         let w = (r.w - 4.0) / items.len() as f32;
         let cell = |i: f32| Rect::new(r.x + 2.0 + w * i, r.y + 2.0, w, r.h - 4.0);
-        let x = self.ease(id((k, "x")), sel as f32, 160.0);
-        let c = cell(x);
+        let x = self.go(id((k, "x")), sel as f32, motion::SELECT);
+        let d = if self.still { 0.0 } else { self.dip(k, self.active == k && self.input.down) };
+        let c = cell(x.clamp(-0.03, items.len() as f32 - 0.97)).inset(d * 1.5);
         if !self.t.dark {
             self.p.shadow(c, 6.0, 3.0, 0.12);
         }
@@ -838,8 +918,8 @@ impl Ui {
                     new = Some(i);
                 }
             }
-            let h = self.ease(id((k, i, "h")), (over || i == sel) as u8 as f32, 110.0);
-            let f = Font::new(13.0).weight(if i == sel { 600 } else { 400 }).center();
+            let h = self.go(id((k, i, "h")), (over || i == sel) as u8 as f32, motion::HOVER);
+            let f = Font::new(13.0).weight(if i == sel { 600 } else { 500 }).center();
             self.p.text(q.inset(3.0), s, f, self.t.soft.mix(self.t.ink, h));
         }
         if self.focus == k && self.ring {
@@ -868,6 +948,7 @@ impl Ui {
         if hit && !open {
             self.popup = Some(Popup { id: k, at: r, items: items.to_vec(), selected: sel, cursor: sel, fresh: true, top: 0, pal: self.t });
             self.preset(id((k, "pop")), 0.0);
+            self.preset(id((k, "rise")), 0.0);
         }
         self.popup_result.filter(|p| p.0 == k).map(|p| p.1).filter(|n| *n != sel)
     }
@@ -887,6 +968,7 @@ impl Ui {
             let at = Rect::new((r.x + (r.w - w) / 2.0).max(8.0), r.y - 6.0, w.min(self.p.dips().0 - 16.0), r.h);
             self.popup = Some(Popup { id: k, at, items: items.to_vec(), selected: sel, cursor: 0, fresh: true, top: 0, pal: self.t });
             self.preset(id((k, "pop")), 0.0);
+            self.preset(id((k, "rise")), 0.0);
         }
         self.popup_result.filter(|p| p.0 == k).map(|p| p.1)
     }
@@ -1062,29 +1144,55 @@ impl Ui {
         self.input.pressed = false;
         self.input.released = false;
         self.input.wheel = 0.0;
+        if done.is_some() {
+            self.preset(id((p.id, "shut")), 1.0);
+        }
         match done {
-            Some(Some(i)) => self.popup_result = Some((p.id, i)),
-            Some(None) => {}
+            Some(Some(i)) => {
+                self.popup_result = Some((p.id, i));
+                self.closing = Some(p);
+            }
+            Some(None) => self.closing = Some(p),
             None => self.popup = Some(p),
         }
     }
 
     fn draw_popup(&mut self) {
-        let Some(p) = self.popup.take() else { return };
-        let r = self.popup_rect(&p);
+        if let Some(p) = self.closing.take() {
+            let a = self.go(id((p.id, "shut")), 0.0, motion::LEAVE);
+            if a > 0.0 && self.popup.is_none() {
+                self.popup_body(&p, a, 0.0);
+                self.closing = Some(p);
+            }
+        }
+        if let Some(p) = self.popup.take() {
+            let a = self.go(id((p.id, "pop")), 1.0, motion::ENTER);
+            let k = self.go(id((p.id, "rise")), 1.0, motion::RISE);
+            self.popup_body(&p, a, 1.0 - k);
+            self.popup = Some(p);
+        }
+    }
+
+    fn popup_body(&mut self, p: &Popup, a: f32, low: f32) {
+        let r = self.popup_rect(p);
+        // 開いた所の側を軸に広げる
+        let below = r.y >= p.at.y;
+        let pose = low != 0.0 && !self.still;
+        if pose {
+            self.p.push_scale((r.x + r.w / 2.0, if below { r.y } else { r.bottom() }), 1.0 - 0.06 * low);
+        }
         let t = std::mem::replace(&mut self.t, p.pal);
         // 濃い操作部の上では、下が透けないようにする
         self.t.panel.3 = 1.0;
-        let a = self.ease(id((p.id, "pop")), 1.0, 90.0);
         self.p.push_fade(a);
-        self.p.shadow(r, 10.0, 16.0, 0.28);
-        self.p.fill(r, 10.0, self.t.panel);
-        self.p.stroke(r, 10.0, self.t.line, 1.0);
+        self.p.shadow(r, 12.0, 16.0, 0.28);
+        self.p.fill(r, 12.0, self.t.panel);
+        self.p.stroke(r, 12.0, self.t.line, 1.0);
         let fit = ((r.h - 8.0) / ITEM) as usize;
         for (i, s) in p.items.iter().enumerate().skip(p.top).take(fit) {
             let q = Rect::new(r.x + 4.0, r.y + 4.0 + (i - p.top) as f32 * ITEM, r.w - 8.0, ITEM);
             if i == p.cursor {
-                self.p.fill(q, 6.0, self.t.control);
+                self.p.fill(q, ROUND, self.t.control);
             }
             self.p.text(Rect::new(q.x + 10.0, q.y, q.w - 40.0, q.h), s, Font::new(13.5), self.t.ink);
             if i == p.selected {
@@ -1097,7 +1205,9 @@ impl Ui {
             self.p.fill(Rect::new(r.right() - 6.0, r.y + 6.0 + track * p.top as f32 / p.items.len() as f32, 3.0, th), 1.5, self.t.press);
         }
         self.p.pop_fade(a);
-        self.popup = Some(p);
+        if pose {
+            self.p.pop_pose();
+        }
         self.t = t;
     }
 }

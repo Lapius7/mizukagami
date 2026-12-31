@@ -59,6 +59,8 @@ pub fn model(ja: bool) -> Model {
         arrange: ArrangeKey::Wipe,
         wipe: Wipe::default(),
         rec: None,
+        pad: false,
+        recent: None,
         toasts: vec![],
         full: false,
         maximized: false,
@@ -295,6 +297,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
         "deck" => return decks(gpu, dir),
         "prefs" => return pages(gpu, dir),
         "readme" => return readme(gpu, dir),
+        o if o == "motion" || o.starts_with("motion-") => return super::film::motions(gpu, dir, o.trim_start_matches("motion").trim_start_matches('-')),
         "walk-deck" | "walk-set" | "walk-live" => return walk(gpu, dir, only),
         _ => {}
     }
@@ -325,7 +328,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     }
     go("hint-broken", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.hint = Some(Hint::Broken); }), none());
     go("hint-slow", std, 1.0, LIGHT, with(true, &|m| { m.phase = Phase::Connecting("iPad".into()); m.hint = Some(Hint::Slow); }), none());
-    go("lost", std, 1.0, DARK, with(true, &|m| m.toasts = vec![Toast { id: 1, text: "iPhone との通信が途切れました".into(), tone: Tone::Bad, action: None, until: 1e9 }]), none());
+    go("lost", std, 1.0, DARK, with(true, &|m| m.toasts = vec![Toast::new(1, "iPhone との通信が途切れました".into(), Tone::Bad, None, 1e9)]), none());
     let one = |m: &mut Model| {
         m.phase = Phase::Live;
         m.feeds[0] = Some(feed("iPhone", (2556, 1180), "H.265"));
@@ -336,13 +339,13 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     };
     go("live-idle", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), none());
     go("live-bar", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), hover(500.0, 200.0));
-    let mute = |m: &mut Model| m.toasts = vec![Toast { id: 1, text: m.w.t("iPad から音が届いていません。つなぎ直すと、音が出ることが多いです", "No sound is coming from iPad. Reconnecting usually fixes it.").into(), tone: Tone::Info, action: Some((m.w.t("つなぎ直す", "Reconnect").into(), Cmd::Again(1))), until: 1e18 }];
+    let mute = |m: &mut Model| m.toasts = vec![Toast::new(1, m.w.t("iPad から音が届いていません。つなぎ直すと、音が出ることが多いです", "No sound is coming from iPad. Reconnecting usually fixes it.").into(), Tone::Info, Some((m.w.t("つなぎ直す", "Reconnect").into(), Cmd::Again(1))), 1e18)];
     go("live-void", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); mute(m); }), hover(500.0, 200.0));
     go("live-void-small", (420.0, 620.0), 1.0, LIGHT, with(true, &|m| { one(m); mute(m); }), hover(200.0, 200.0));
     go("live-void-small-en", (420.0, 620.0), 1.0, DARK, with(false, &|m| { one(m); mute(m); }), hover(200.0, 200.0));
     go("live-quiet", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0].as_mut().unwrap().quiet = true; }), hover(500.0, 200.0));
     go("live-bar-hover", (1120.0, 518.0), 1.5, LIGHT, with(true, &one), hover(590.0, 480.0));
-    go("live-rec-stats", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.stats = true; m.rec = Some(Recording { secs: 754, waiting: false, paused: false, bytes: 312 << 20, raw: false }); m.toasts = vec![Toast { id: 1, text: "静止画を保存しました".into(), tone: Tone::Good, action: Some(("フォルダーを開く".into(), Cmd::Close)), until: 1e9 }]; }), hover(500.0, 200.0));
+    go("live-rec-stats", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.stats = true; m.rec = Some(Recording { secs: 754, waiting: false, paused: false, bytes: 312 << 20, raw: false }); m.toasts = vec![Toast::new(1, "静止画を保存しました".into(), Tone::Good, Some(("フォルダーを開く".into(), Cmd::Close)), 1e9)]; }), hover(500.0, 200.0));
     go("live-portrait", (390.0, 844.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0] = Some(feed("iPhone", (1180, 2556), "H.265")); }), hover(200.0, 300.0));
     go("live-mini", (320.0, 180.0), 1.0, LIGHT, with(true, &one), hover(150.0, 60.0));
     go("two-wipe", (1120.0, 630.0), 1.0, LIGHT, with(true, &two), hover(1020.0, 520.0));
@@ -354,7 +357,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
         m.undo = true;
     };
     go("two-wipe-cut", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); cam(m); }), hover(1020.0, 520.0));
-    go("two-hidden", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.wipe.hidden = true; m.toasts = vec![Toast { id: 1, text: "小さい映像を隠しました。下の操作部からも戻せます".into(), tone: Tone::Info, action: Some(("元に戻す".into(), Cmd::ShowSub)), until: 1e9 }]; }), hover(500.0, 200.0));
+    go("two-hidden", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.wipe.hidden = true; m.toasts = vec![Toast::new(1, "小さい映像を隠しました。下の操作部からも戻せます".into(), Tone::Info, Some(("元に戻す".into(), Cmd::ShowSub)), 1e9)]; }), hover(500.0, 200.0));
     go("two-away", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.feeds.iter_mut().flatten().for_each(|f| f.away = Some(8.0)); }), none());
     go("one-away-en", (520.0, 300.0), 1.0, LIGHT, with(false, &|m| { one(m); m.feeds[0].as_mut().unwrap().away = Some(8.0); }), none());
     go("two-pin", (1120.0, 630.0), 1.0, LIGHT, with(true, &|m| { two(m); m.pin = Some("4827".into()); }), hover(500.0, 300.0));
@@ -377,7 +380,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     go("live-bar-all", (1280.0, 620.0), 1.0, LIGHT, with(true, &|m| { two(m); m.bar = Item::ALL.to_vec(); }), hover(400.0, 100.0));
 }
 
-fn looks(m: &mut Model, s: &mut Settings) {
+pub fn looks(m: &mut Model, s: &mut Settings) {
     let role = |id: &str, f: &dyn Fn(&mut Device)| {
         let mut d = Device { name: id.into(), ..Default::default() };
         f(&mut d);

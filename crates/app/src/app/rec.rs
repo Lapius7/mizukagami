@@ -141,6 +141,11 @@ impl App {
     pub fn record_stop(&mut self, wait: bool) {
         let Some(r) = self.rec.take() else { return };
         self.m.rec = None;
+        if !wait {
+            // 止めたボタンの所から、保存の通知へつなぐ
+            let from = self.overlay.rec_at;
+            self.saving(self.m.w.t("録画を保存しています", "Saving the recording"), None, from);
+        }
         self.sources.iter().for_each(|s| s.stop_raw());
         self.wire();
         self.stir();
@@ -183,11 +188,22 @@ impl App {
         }
     }
 
+    /// 保存が終わるまでの通知。終わったら `saved` が同じ通知を書き換える。
+    pub fn saving(&mut self, text: &str, pic: Option<Arc<crate::gfx::Target>>, from: Option<receiver_core::layout::Rect>) {
+        self.m.toasts.retain(|t| !t.busy);
+        self.toast(text.into(), Tone::Info, None);
+        if let Some(t) = self.m.toasts.last_mut() {
+            (t.pic, t.from, t.busy, t.until) = (pic, from, true, ms() + 60_000.0);
+        }
+    }
+
     pub fn shot(&mut self) {
         if self.m.phase != Phase::Live {
             return;
         }
         let Some(p) = self.name(if self.set.shot == receiver_core::settings::ShotFormat::Jpeg { "jpg" } else { "png" }) else { return };
+        self.overlay.flash(ms());
+        self.dirty = true;
         let (gpu, scene, desk) = (self.desk.gpu.clone(), self.plain(), self.desk.clone());
         let each = self.set.shot_each;
         // 利用者のクリップボードを、試験で書き換えない
@@ -200,6 +216,11 @@ impl App {
             let why = |e: windows::core::Error| log(format!("screenshot failed: {:08x}", e.code().0));
             let mut run = |r: windows::core::Result<crate::shot::Image>, p: PathBuf| -> windows::core::Result<()> {
                 let i = r?;
+                if files.is_empty() {
+                    if let Ok(t) = crate::shot::small(&gpu, &i) {
+                        desk.send(Note::Took(Arc::new(t)));
+                    }
+                }
                 let p = crate::record::free_name(&p, 0);
                 crate::shot::save(&i, &p)?;
                 log(format!("screenshot {}x{}", i.w, i.h));
@@ -325,6 +346,12 @@ impl App {
         self.m.saved.extend(s.files);
         let n = self.m.saved.len().saturating_sub(20);
         self.m.saved.drain(..n);
-        self.toast(t.into(), tone, open);
+        // 途中の通知があれば、同じ場所で書き換える
+        if let Some(b) = self.m.toasts.iter_mut().rev().find(|t| t.busy) {
+            (b.text, b.tone, b.action, b.busy, b.until) = (t.into(), tone, open, false, ms() + 5000.0);
+            self.dirty = true;
+        } else {
+            self.toast(t.into(), tone, open);
+        }
     }
 }

@@ -8,6 +8,8 @@ mod audio;
 #[cfg(windows)]
 mod decode;
 #[cfg(windows)]
+mod director;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod net;

@@ -4,6 +4,7 @@
 use super::kit::*;
 use super::model::*;
 use super::paint::*;
+use receiver_core::motion;
 use super::prefs::key_name;
 use receiver_core::layout::{compose, fit, wipe_at, Rect, View, Wipe, MAX_ZOOM, WIPE_MAX, WIPE_MIN};
 use receiver_core::profile::Look as Shot;
@@ -104,14 +105,25 @@ pub fn item_icon(i: Item) -> u16 {
     }
 }
 
+/// 録画の赤。
+pub const REC: Color = rgb(0xF0565B);
+
+/// 録画の印。`k` が 1 に近づくほど、始める点から止める四角へ変わる。
+pub fn rec_mark(ui: &Ui, x: f32, y: f32, k: f32, paused: bool) {
+    let k = k.clamp(0.0, 1.0);
+    ui.p.ring(x, y, 7.5 + 2.0 * k, ui.t.ink.a(1.0 - k), PEN);
+    let h = 4.2 + 0.8 * k;
+    ui.p.fill(Rect::new(x - h, y - h, h * 2.0, h * 2.0), 4.2 - 1.7 * k, REC.a(if paused { 0.5 } else { 1.0 }));
+}
+
 /// 操作の印。文字の書体にないものは、その場で描く。
 pub fn draw_item(ui: &Ui, i: Item, r: Rect, c: Color) {
     match i {
         Item::Arrange => arrange_icon(&ui.p, ArrangeKey::Wipe, Rect::new(r.x + r.w / 2.0 - 10.0, r.y + r.h / 2.0 - 7.0, 20.0, 14.0), c),
         Item::Record => {
             let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            ui.p.ring(x, y, 7.5, c, 1.4);
-            ui.p.circle(x, y, 4.2, rgb(0xF0565B));
+            ui.p.ring(x, y, 7.5, c, PEN);
+            ui.p.circle(x, y, 4.2, REC);
         }
         _ => ui.p.icon(r, item_icon(i), 16.0, c),
     }
@@ -292,7 +304,7 @@ impl Deck {
         let first = ui.placed();
         ui.p.push_clip(area);
         scroll = scroll.clamp(0.0, self.max);
-        let off = ui.ease(id(("deck-scroll", key)), scroll, 70.0);
+        let off = ui.go(id(("deck-scroll", key)), scroll, motion::SCROLL);
         let mut l = List { x, y: top + 4.0 - (off * ui.p.scale).round() / ui.p.scale, w: inner, find: self.query.to_lowercase(), hits: 0, under: None, caps: vec![] };
         let from = l.y;
         if l.finding() {
@@ -351,7 +363,7 @@ impl Deck {
             if *tab == Tab::Layout {
                 arrange_icon(&ui.p, ArrangeKey::Wipe, Rect::new(q.x + q.w / 2.0 - 10.0, q.y + 11.0, 20.0, 14.0), if on { t.accent } else { t.ink });
             }
-            let on = ui.ease(id((k, i)), on as u8 as f32, 140.0);
+            let on = ui.go(id((k, i)), on as u8 as f32, motion::TINT);
             ui.p.fill(Rect::new(q.x + q.w / 2.0 - 8.0 * on, q.bottom() - 1.0, 16.0 * on, 2.0), 1.0, t.accent.a(on));
         }
         let end = x + inner + 6.0;
@@ -410,9 +422,9 @@ impl Deck {
         let k = id(("section", key));
         let bar = Rect::new(r.x - 6.0, r.y, r.w + 12.0 - if changed { 40.0 } else { 0.0 }, r.h);
         let (over, down, hit) = ui.press(k, bar);
-        let h = ui.ease(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, 110.0);
+        let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, motion::HOVER);
         ui.p.fill(bar, 6.0, ui.t.hover.a(0.6 * h));
-        let a = ui.ease(id((k, "a")), open as u8 as f32, 130.0);
+        let a = ui.go(id((k, "a")), open as u8 as f32, motion::TURN);
         let (cx, cy) = (r.x + 5.0, r.y + r.h / 2.0);
         let (sn, cs) = (a * std::f32::consts::FRAC_PI_2).sin_cos();
         let turn = |x: f32, y: f32| (cx + x * cs - y * sn, cy + x * sn + y * cs);
@@ -1100,8 +1112,8 @@ impl Deck {
             } else {
                 let body = Rect::new(q.x, q.y, q.w - 40.0, q.h);
                 let (over, down, hit) = ui.press(k, body);
-                let o = ui.ease(id((k, "o")), on as u8 as f32, 130.0);
-                let h = ui.ease(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, 110.0);
+                let o = ui.go(id((k, "o")), on as u8 as f32, motion::TINT);
+                let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, motion::HOVER);
                 ui.p.fill(q, 8.0, ui.t.control.a(0.55).mix(ui.t.tint, o).mix(ui.t.hover, h * (1.0 - o)));
                 if o > 0.0 {
                     ui.p.stroke(q, 8.0, ui.t.accent.a(o), 1.5);
@@ -1171,7 +1183,7 @@ impl Deck {
                 None => {
                     let k = id("deck-rec");
                     let (over, down, hit) = ui.press(k, q);
-                    let h = ui.ease(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.6, 110.0);
+                    let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.6, motion::HOVER);
                     ui.p.fill(q, 10.0, ui.t.control.mix(ui.t.hover, h));
                     let (cx, cy) = (q.x + 36.0, q.y + 32.0);
                     ui.p.ring(cx, cy, 17.0, ui.t.ink.a(if live { 0.8 } else { 0.3 }), 2.0);
@@ -1280,7 +1292,7 @@ impl Deck {
                     let r = Rect::new(l.x - 6.0, l.y, l.w + 12.0, 32.0);
                     let k = id(("saved", i));
                     let (over, down, hit) = ui.press(k, r);
-                    let h = ui.ease(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, 110.0);
+                    let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.5, motion::HOVER);
                     ui.p.fill(r, 6.0, ui.t.hover.a(0.7 * h));
                     let mp4 = p.extension().is_some_and(|e| e == "mp4");
                     ui.p.icon(Rect::new(r.x + 6.0, r.y, 18.0, r.h), if mp4 { glyph::PLAY } else { glyph::CAMERA }, 13.0, ui.t.soft);
@@ -1371,7 +1383,7 @@ impl Deck {
                 ui.active = k;
                 ui.focus = k;
             }
-            let h = ui.ease(id((k, "h")), (over || held.is_some()) as u8 as f32, 110.0);
+            let h = ui.go(id((k, "h")), (over || held.is_some()) as u8 as f32, motion::HOVER);
             if held.is_some() {
                 ui.p.shadow(r, 8.0, 8.0, 0.25);
                 ui.p.fill(r, 8.0, ui.t.panel);
@@ -1521,7 +1533,7 @@ pub fn switch(ui: &mut Ui, key: impl std::hash::Hash, r: Rect, name: &str, on: b
 fn meter(ui: &mut Ui, key: impl std::hash::Hash, r: Rect, v: f32) {
     // 小さい音も見えるよう、-54 dB から 0 dB までを並べる
     let to = ((20.0 * v.max(1e-5).log10() + 54.0) / 54.0).clamp(0.0, 1.0);
-    let k = ui.ease(id(key), to, if ui.still { 1.0 } else { 90.0 });
+    let k = ui.go(id(key), to, motion::LEVEL);
     ui.p.fill(r, r.h / 2.0, ui.t.press);
     if k > 0.01 {
         ui.p.fill(Rect::new(r.x, r.y, r.w * k, r.h), r.h / 2.0, if k > 0.96 { ui.t.danger } else { ui.t.accent });
@@ -1536,8 +1548,8 @@ pub fn swatches(ui: &mut Ui, key: &str, r: Rect, list: &[u32], now: u32) -> Opti
         let k = id((key, i));
         let q = Rect::new(x - step / 2.0, r.y, step, r.h);
         let (over, _, hit) = ui.press(k, q);
-        let o = ui.ease(id((k, "o")), (*c == now) as u8 as f32, 120.0);
-        let h = ui.ease(id((k, "h")), over as u8 as f32, 110.0);
+        let o = ui.go(id((k, "o")), (*c == now) as u8 as f32, motion::TINT);
+        let h = ui.go(id((k, "h")), over as u8 as f32, motion::HOVER);
         if o > 0.0 {
             ui.p.ring(x, y, 13.5, ui.t.accent.a(o), 2.0);
         }

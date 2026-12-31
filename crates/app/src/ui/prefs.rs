@@ -5,6 +5,7 @@ use super::deck::{arrange_name, shape_name, stats_rows, swatches};
 use super::kit::*;
 use super::model::Words;
 use super::paint::*;
+use receiver_core::motion;
 use receiver_core::layout::{Rect, WIPE_MAX, WIPE_MIN};
 use receiver_core::settings::*;
 
@@ -317,8 +318,8 @@ impl Prefs {
             let k = id(("page", i));
             let (over, down, hit) = ui.press(k, r);
             let here = *p == self.page && self.query.is_empty();
-            let on = ui.ease(id((k, "on")), here as u8 as f32, 130.0);
-            let h = ui.ease(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.6, 110.0);
+            let on = ui.go(id((k, "on")), here as u8 as f32, motion::TINT);
+            let h = ui.go(id((k, "h")), over as u8 as f32 + down as u8 as f32 * 0.6, motion::HOVER);
             ui.p.fill(r, 8.0, t.panel.a(on).mix(t.hover.a(0.9), h * (1.0 - on) * 0.7));
             let ink = t.soft.mix(t.accent, on);
             ui.p.icon(Rect::new(r.x + 6.0, r.y, 28.0, r.h), icon(*p), 16.0, ink);
@@ -353,7 +354,7 @@ impl Prefs {
             ui.input.wheel = 0.0;
         }
         self.scroll = self.scroll.clamp(0.0, self.max);
-        let off = ui.ease(id(("scroll", self.page as u32, self.query.is_empty())), self.scroll, 70.0);
+        let off = ui.go(id(("scroll", self.page as u32, self.query.is_empty())), self.scroll, motion::SCROLL);
         let x = side + if pw < 720.0 { 24.0 } else { 36.0 };
         let mut rows = Rows { x, y: 24.0 - (off * ui.p.scale).round() / ui.p.scale, w: (pw - x - (x - side)).min(700.0), first: true, find: self.query.clone(), hits: 0 };
         let top = rows.y;

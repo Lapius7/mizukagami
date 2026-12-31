@@ -113,7 +113,7 @@ pub enum Tone {
     Bad,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Toast {
     pub id: u64,
     pub text: String,
@@ -121,6 +121,18 @@ pub struct Toast {
     pub action: Option<(String, Cmd)>,
     /// 消える時刻(ミリ秒)。
     pub until: f64,
+    /// 撮った絵。小さく添える。
+    pub pic: Option<Arc<Target>>,
+    /// 起きた場所(窓の中の画素)。通知は、ここから出てくる。
+    pub from: Option<Rect>,
+    /// まだ終わっていない。
+    pub busy: bool,
+}
+
+impl Toast {
+    pub fn new(id: u64, text: String, tone: Tone, action: Option<(String, Cmd)>, until: f64) -> Toast {
+        Toast { id, text, tone, action, until, pic: None, from: None, busy: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +159,10 @@ pub struct Model {
     pub arrange: ArrangeKey,
     pub wipe: Wipe,
     pub rec: Option<Recording>,
+    /// 待機画面に描く端末が iPad か。
+    pub pad: bool,
+    /// 前につないだ端末の名前と、いまの見せ方の名前。
+    pub recent: Option<(String, String)>,
     pub toasts: Vec<Toast>,
     pub full: bool,
     pub maximized: bool,
@@ -203,6 +219,10 @@ impl Model {
     pub fn unseen(&self) -> Option<&Feed> {
         self.feeds[1].as_ref().filter(|_| self.two() && (self.arrange == ArrangeKey::Single || self.arrange == ArrangeKey::Wipe && self.wipe.hidden))
     }
+    /// 案内に書く、端末の種類。
+    pub fn kind(&self) -> &'static str {
+        if self.pad { "iPad" } else { "iPhone" }
+    }
     pub fn two(&self) -> bool {
         self.feeds.iter().all(|f| f.is_some())
     }
@@ -241,7 +261,8 @@ pub enum Cmd {
     Arrange(ArrangeKey),
     Wipe(Wipe),
     /// ワイプから手を離した。吸着させて覚える。
-    WipeDone,
+    /// 渡すのは、離したときの速さ(1 秒あたりの画素)。
+    WipeDone([f32; 2]),
     Volume(usize, f32),
     Mute(usize),
     /// 見せ方を変える。`true` は、ひと続きの操作の始まり。

@@ -26,7 +26,7 @@ pub struct Image {
 pub fn take(gpu: &Gpu, scene: &Scene) -> Result<Image> {
     let frames = scene.frames();
     let (cw, ch) = (scene.size.0 as f32, scene.size.1 as f32);
-    let rects = scene.layers(&frames, scene.views(&frames), [None, None], (cw, ch), |r| r.map(|r| r.map(|r| (r, 1.0))));
+    let rects = scene.layers(&frames, (cw, ch));
     let l = rects.first().ok_or(E_FAIL)?;
     let own = l.view.size(l.frame.info.width as f32, l.frame.info.height as f32);
     let scale = own.1 / l.rect.h.max(1.0);
@@ -80,13 +80,43 @@ pub fn load_at(gpu: &Gpu, path: &Path, size: Option<(u32, u32)>) -> Result<Targe
         c.Initialize(&s, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let mut px = vec![0u8; w as usize * h as usize * 4];
         c.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-        let t = gpu.shared(w, h)?;
-        let _g = gpu.draw.lock().unwrap();
+        upload(gpu, w, h, &px)
+    }
+}
+
+/// 画素を、画面の部品から使える絵にする。
+pub fn upload(gpu: &Gpu, w: u32, h: u32, px: &[u8]) -> Result<Target> {
+    let t = gpu.shared(w, h)?;
+    let _g = gpu.draw.lock().unwrap();
+    unsafe {
         gpu.ctx.UpdateSubresource(&t.tex, 0, None, px.as_ptr() as *const _, w * 4, 0);
         gpu.ctx.Flush();
-        drop(_g);
-        Ok(t)
     }
+    Ok(t)
+}
+
+/// 通知に添える、小さくした絵。
+pub fn small(gpu: &Gpu, i: &Image) -> Result<Target> {
+    let k = (i.w.max(i.h) as f32 / 720.0).max(1.0);
+    let (w, h) = (((i.w as f32 / k) as u32).max(1), ((i.h as f32 / k) as u32).max(1));
+    let mut px = vec![255u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let span = |v: u32, all: u32| ((v as f32 * k) as u32, (((v + 1) as f32 * k) as u32).min(all));
+            let ((x0, x1), (y0, y1)) = (span(x, i.w), span(y, i.h));
+            let (mut sum, mut n) = ([0u32; 3], 0);
+            for v in y0..y1.max(y0 + 1).min(i.h) {
+                for u in x0..x1.max(x0 + 1).min(i.w) {
+                    let a = ((v * i.w + u) * 4) as usize;
+                    (0..3).for_each(|c| sum[c] += i.px[a + c] as u32);
+                    n += 1;
+                }
+            }
+            let a = ((y * w + x) * 4) as usize;
+            (0..3).for_each(|c| px[a + c] = (sum[c] / n.max(1)) as u8);
+        }
+    }
+    upload(gpu, w, h, &px)
 }
 
 fn encode(img: &Image, to: &IStream, jpeg: bool) -> Result<()> {

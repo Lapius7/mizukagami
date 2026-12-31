@@ -16,6 +16,7 @@ use crate::util::*;
 use receiver_core::airplay::Profile;
 use receiver_core::brand;
 use receiver_core::clock::now_ns;
+use receiver_core::motion;
 use receiver_core::layout::{camera_crop, compose, side, window_size, Rect, View, Views};
 use receiver_core::pairing::Identity;
 use receiver_core::server::{Closed, DeviceInfo, Host, Sink, SourceId, Step};
@@ -105,6 +106,8 @@ enum Note {
     Open(Arc<Source>),
     Step(Step),
     Saved(rec::Saved),
+    /// 静止画を撮り終えた。保存はこれから。
+    Took(Arc<crate::gfx::Target>),
     Outputs(Vec<(String, String)>),
     Folder(PathBuf),
     Image(PathBuf),
@@ -550,7 +553,6 @@ struct Glide {
 
 /// 計測の間隔。
 const EVERY: f64 = 1000.0;
-const GLIDE: f64 = 260.0;
 /// これより短い途切れでは、何も出さない(秒)。
 const AWAY: f32 = 0.5;
 /// 画面が動かない間も、時計の答えは 1 秒ごとに返る。これだけ何も届かなければ、切れたとみる。
@@ -641,6 +643,8 @@ pub struct App {
     shape: Option<(f32, f32)>,
     /// 窓の面積。回しても映像の大きさを保つ。
     area: f32,
+    /// ワイプから手を離したときの速さ。
+    fling: [f32; 2],
     toast_id: u64,
     /// 切れた端末と、最後に何か届いた時刻。
     lost: HashMap<u64, f64>,
@@ -925,7 +929,13 @@ pub fn run(o: Opts) {
             sources: [None, None],
             smooth: set.smooth,
             animate: !set.reduce_motion && !system_still(),
+            motion: set.video_motion,
             live: false,
+            held: false,
+            fling: [0.0; 2],
+            dock: None,
+            pocket: None,
+            under: true,
             ui: None,
             soft: [false; 2],
             stamp: 0,
@@ -959,6 +969,8 @@ pub fn run(o: Opts) {
             arrange: set.arrange,
             wipe: set.wipe,
             rec: None,
+            pad: false,
+            recent: None,
             toasts: vec![],
             full: false,
             maximized: false,
@@ -1030,6 +1042,7 @@ pub fn run(o: Opts) {
             before: None,
             shape: None,
             area,
+            fling: [0.0; 2],
             toast_id: 0,
             lost: HashMap::new(),
             frozen: None,
@@ -1388,7 +1401,7 @@ impl App {
 
     fn toast(&mut self, text: String, tone: Tone, action: Option<(String, Cmd)>) {
         self.toast_id += 1;
-        self.m.toasts.push(Toast { id: self.toast_id, text, tone, action, until: ms() + 5000.0 });
+        self.m.toasts.push(Toast::new(self.toast_id, text, tone, action, ms() + 5000.0));
         if self.m.toasts.len() > 3 {
             self.m.toasts.remove(0);
         }
@@ -1704,6 +1717,10 @@ impl App {
                     self.stir();
                 }
                 Note::Saved(s) => self.saved(s),
+                Note::Took(p) => {
+                    let all = receiver_core::layout::Rect::new(0.0, 0.0, self.px.0 as f32, self.px.1 as f32);
+                    self.saving(self.m.w.t("静止画を保存しています", "Saving the screenshot"), Some(p), Some(all));
+                }
                 Note::Outputs(l) => self.heard(l),
                 Note::Folder(p) => self.change(|s| s.folder = p.to_string_lossy().into_owned()),
                 Note::Image(p) => self.change(|s| {
@@ -1724,8 +1741,10 @@ impl App {
                     self.paired = -1e9;
                     let me = safe(&s.device.id);
                     let fresh = !self.set.devices.contains_key(&me);
+                    let last = self.set.devices.values().map(|d| d.seen).max().unwrap_or(0);
                     let d = self.set.devices.entry(me.clone()).or_insert_with(Device::default);
                     d.name = s.device.name.clone();
+                    (d.pad, d.seen) = (s.device.model.starts_with("iPad"), last + 1);
                     let main = d.main;
                     if self.sources.is_empty() {
                         self.auto = self.set.record_auto;
@@ -1875,8 +1894,8 @@ impl App {
                         None => Arc::new(gpu.shared(w, h)?),
                     };
                     let finish = crate::gfx::Finish { tone: d.tone, ..Default::default() };
-                    let l = crate::gfx::Layer { frame: &f, view: v, rect: Rect::new(0.0, 0.0, w as f32, h as f32), radius: 0.0, alpha: 1.0, finish, soft: None };
-                    self.comp.as_ref().unwrap().draw(gpu, &to.rtv, w as f32, h as f32, &Backdrop::Black, &[l], None);
+                    let l = crate::gfx::Layer { frame: &f, view: v, rect: Rect::new(0.0, 0.0, w as f32, h as f32), radius: 0.0, alpha: 1.0, finish, soft: None, case: None };
+                    self.comp.as_ref().unwrap().draw(gpu, &to.rtv, w as f32, h as f32, &Backdrop::Black, &[l], None, false);
                     unsafe { gpu.ctx.Flush() };
                     t.drawn = Some(to);
                     t.ready = true;
@@ -2036,6 +2055,15 @@ impl App {
         } else {
             Phase::Waiting
         };
+        // 待機画面の端末は、つないでいる端末か、前につないだ端末に合わせる
+        let last = self.set.devices.values().filter(|d| d.seen > 0).max_by_key(|d| d.seen);
+        let pad = self.sources.first().map_or_else(|| last.is_some_and(|d| d.pad), |s| s.device.model.starts_with("iPad"));
+        let recent = last.filter(|_| phase == Phase::Waiting).map(|d| (d.name.clone(), self.set.profile(self.set.profile).map_or(String::new(), |p| p.name.clone())));
+        if (pad, &recent) != (self.m.pad, &self.m.recent) {
+            // 去っていく映像が戻る先は、端末が切れても変えない
+            (self.m.pad, self.m.recent) = (pad, recent);
+            self.dirty = true;
+        }
         if phase != self.m.phase {
             self.m.phase = phase;
             self.dirty = true;
@@ -2178,6 +2206,12 @@ impl App {
         s.live = self.overlay.dragging() || self.deck.dragging();
         s.smooth = self.set.smooth;
         s.animate = !self.ui.still;
+        s.motion = self.set.video_motion;
+        s.held = self.overlay.holding();
+        s.fling = self.fling;
+        s.under = self.overlay.under(&self.m);
+        s.dock = s.under.then(|| Overlay::glass(&self.m, (self.px.0 as f32, self.px.1 as f32), self.dpi)).flatten();
+        s.pocket = Some(self.overlay.pocket(&self.m, self.dpi));
         s.finish = std::array::from_fn(|i| crate::gfx::Finish { tone: self.device(i).tone, style: self.set.styles[i], fast: self.set.scaling == Scaling::Fast });
     }
 
@@ -2244,11 +2278,10 @@ impl App {
 
     fn glide(&mut self) {
         let Some(g) = &self.glide else { return };
-        let k = ((ms() - g.start) / GLIDE).clamp(0.0, 1.0) as f32;
-        let e = 1.0 - (1.0 - k).powi(4);
+        let e = motion::WINDOW.after((ms() - g.start) as f32);
         let v: [f32; 4] = std::array::from_fn(|i| (g.from[i] + (g.to[i] - g.from[i]) * e).round());
         let _ = unsafe { SetWindowPos(self.hwnd, None, v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
-        if k >= 1.0 || MODAL.get() {
+        if e >= 1.0 || MODAL.get() {
             self.glide = None;
         }
         self.sync_size();
@@ -2295,6 +2328,8 @@ impl App {
         let mut set = self.set.clone();
         let (ov, m, deck) = (&mut self.overlay, &self.m, &mut self.deck);
         ov.begin(&self.ui, m, now);
+        let paged = self.dpi * ov.page_zoom(m, dips);
+        self.page.input.at = (self.ui.input.at.0 * scale / paged, self.ui.input.at.1 * scale / paged);
         let mut next: Option<f64> = None;
         for (page, ui) in [(true, &mut self.page), (false, &mut self.ui)] {
             // 出す物がない側は描かない
@@ -2304,7 +2339,7 @@ impl App {
                 }
                 continue;
             }
-            if let Err(e) = ui.p.resize(self.px, scale) {
+            if let Err(e) = ui.p.resize(self.px, if page { paged } else { scale }) {
                 log(format!("overlay resize: {:08x}", e.code().0));
             }
             ui.begin(now);
@@ -2367,6 +2402,10 @@ impl App {
         }
         for c in std::mem::take(&mut self.overlay.cmds) {
             self.run(c);
+        }
+        if self.overlay.dragging() && self.dirty {
+            // つかんでいる間は、動いた先に枠をすぐ合わせる
+            self.drawn = 0.0;
         }
     }
 
@@ -2480,11 +2519,22 @@ impl App {
                 }
             }
             Cmd::Arrange(a) => {
+                if a == ArrangeKey::Single && self.m.two() && self.m.unseen().is_none() {
+                    self.overlay.tuck(ms());
+                }
                 self.change(|s| s.arrange = a);
                 self.m.arrange = a;
             }
             Cmd::Wipe(w) => self.change(|s| s.wipe = receiver_core::layout::Wipe { hidden: false, ..w }),
-            Cmd::WipeDone => self.change(|s| s.wipe = s.wipe.snapped()),
+            Cmd::WipeDone(v) => {
+                // 勢いのまま少し進んだ所を、収まる場所にする。ゆっくり離したときは、置いた所に残す
+                let (w, h) = (self.px.0 as f32, self.px.1 as f32);
+                let v = if v[0].hypot(v[1]) < 200.0 * self.dpi { [0.0; 2] } else { v };
+                self.fling = if self.set.video_motion && !self.ui.still { v } else { [0.0; 2] };
+                let r = self.m.feeds[1].as_ref().and_then(|f| f.rect).unwrap_or_default();
+                let go = |at: f32, v: f32, room: f32| (at + v * 0.15 / room.max(1.0)).clamp(0.0, 1.0);
+                self.change(|s| s.wipe = receiver_core::layout::Wipe { x: go(s.wipe.x, v[0], w - r.w), y: go(s.wipe.y, v[1], h - r.h), ..s.wipe }.snapped());
+            }
             Cmd::View(i, v, first) => self.reframe(i, first, |d, n| {
                 let crop = v.source_crop();
                 let moved = crop.iter().zip(d.views[n].source_crop()).any(|(a, b)| (a - b).abs() > 1e-5);
@@ -2590,6 +2640,7 @@ impl App {
             Action::HideWipe if self.m.unseen().is_some() => self.run(Cmd::ShowSub),
             Action::HideWipe if self.sources.len() == 2 && self.m.arrange == ArrangeKey::Wipe => {
                 self.m.wipe.hidden = true;
+                self.overlay.tuck(ms());
                 self.check = true;
                 let w = self.m.w;
                 let s = w.t("小さい映像を隠しました。下の操作部からも戻せます", "Small screen hidden. You can bring it back from the bottom bar");
@@ -2937,9 +2988,9 @@ impl App {
         let r = (|| -> windows::core::Result<()> {
             let t = gpu.target(w, h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM)?;
             let comp = crate::gfx::Compositor::new(&gpu)?;
-            let layers = scene.layers(&frames, scene.views(&frames), [None, None], (w as f32, h as f32), |r| r.map(|r| r.map(|r| (r, 1.0))));
+            let layers = scene.layers(&frames, (w as f32, h as f32));
             // 本体の窓に出している絵。重ねた窓の部品は入らない
-            comp.draw(&gpu, &t.rtv, w as f32, h as f32, &scene.back, &layers, scene.ui.as_deref());
+            comp.draw(&gpu, &t.rtv, w as f32, h as f32, &scene.back, &layers, scene.ui.as_deref(), scene.under);
             let (w, h, mut px) = self.ui.p.read(&t)?;
             if self.over_on {
                 // 重ねた窓の絵を、もう 1 度描いて上に重ねる
