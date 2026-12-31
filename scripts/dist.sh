@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")/.."
 . <(grep -E '^BRAND_ID=' brand.env)
-[ "$1" = "--built" ] || cargo build --release --target x86_64-pc-windows-gnu -p receiver-app
+[ "$1" = "--built" ] || cargo build --locked --release --target x86_64-pc-windows-gnu -p receiver-app
 mkdir -p dist
 /bin/cp -f target/x86_64-pc-windows-gnu/release/receiver.exe "dist/$BRAND_ID.exe"
 ls -l "dist/$BRAND_ID.exe"
