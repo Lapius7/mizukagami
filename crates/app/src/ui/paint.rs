@@ -104,6 +104,8 @@ pub struct Painter {
     round: ID2D1StrokeStyle,
     /// 重ねて掛けている拡大とずらし。
     pose: RefCell<Vec<Matrix3x2>>,
+    /// 一度だけ描いて使い回す絵と、その場所。
+    sheet: RefCell<Option<(ID2D1Bitmap1, Rect)>>,
 }
 
 fn rf(r: &Rect) -> D2D_RECT_F {
@@ -233,6 +235,7 @@ impl Painter {
                 formats: RefCell::default(),
                 round: round.into(),
                 pose: RefCell::default(),
+                sheet: RefCell::default(),
             })
         }
     }
@@ -468,6 +471,66 @@ impl Painter {
     }
     pub fn push_shift(&self, x: f32, y: f32) {
         self.push_pose(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: x, M32: y });
+    }
+    /// `r` に描くはずの物を、別の絵に描いておく。薄くする指定(`push_fade`)の外で呼ぶ。
+    pub fn sketch(&self, r: Rect, draw: impl FnOnce()) {
+        let px = |v: f32| (v * self.scale).floor() / self.scale;
+        let r = Rect::new(px(r.x), px(r.y), r.w, r.h);
+        let size = D2D_SIZE_U { width: (r.w * self.scale).ceil().max(1.0) as u32, height: (r.h * self.scale).ceil().max(1.0) as u32 };
+        let d = || -> Result<()> {
+            unsafe {
+                let old = self.sheet.borrow_mut().take().filter(|(b, _)| b.GetPixelSize() == size && b.GetSize().width == size.width as f32 / self.scale);
+                let b = match old {
+                    Some((b, _)) => b,
+                    None => {
+                        let dpi = 96.0 * self.scale;
+                        let p = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                            dpiX: dpi,
+                            dpiY: dpi,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                            ..Default::default()
+                        };
+                        self.dc.CreateBitmap(size, None, 0, &p)?
+                    }
+                };
+                let was = self.dc.GetTarget()?;
+                let pose = self.pose.replace(vec![Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: -r.x, M32: -r.y }]);
+                self.dc.SetTarget(&b);
+                self.transform(Matrix3x2::identity());
+                self.dc.Clear(None);
+                draw();
+                self.dc.SetTarget(&was);
+                self.pose.replace(pose);
+                self.transform(Matrix3x2::identity());
+                self.sheet.replace(Some((b, r)));
+                Ok(())
+            }
+        };
+        let _ = d();
+    }
+    /// `sketch` の絵を、`y` の線で上下を返して映す。線から `deep` までを細く分け、`bend` の分だけ横へずらしながら消す。
+    pub fn mirror(&self, y: f32, deep: f32, a: f32, bend: impl Fn(f32) -> f32) {
+        let sheet = self.sheet.borrow();
+        let Some((b, r)) = sheet.as_ref() else { return };
+        let k = self.scale;
+        // 継ぎ目が出ないよう、画素の境目で分ける
+        let (line, step) = ((y * k).round(), k.round().max(1.0));
+        self.transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: line * 2.0 / k });
+        unsafe { self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED) };
+        let mut i = (line - (r.bottom() * k).round()).max(0.0);
+        while i < deep * k {
+            let (top, bottom) = ((line - i - step) / k, (line - i) / k);
+            let x = r.x + bend(i / k);
+            let from = Rect::new(0.0, top - r.y, r.w, bottom - top);
+            if from.y < 0.0 {
+                break;
+            }
+            unsafe { self.dc.DrawBitmap(b, Some(&rf(&Rect::new(x, top, r.w, bottom - top))), a * 0.95 * (1.0 - i / (deep * k)), D2D1_INTERPOLATION_MODE_LINEAR, Some(&rf(&from)), None) };
+            i += step;
+        }
+        unsafe { self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        self.transform(Matrix3x2::identity());
     }
     /// 別に描いた絵(BGRA)を置く。
     pub fn picture(&self, t: &Target, r: Rect, radius: f32) {

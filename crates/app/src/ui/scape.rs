@@ -132,6 +132,18 @@ impl Overlay {
         Some(Port { glass: Rect::new(r.x * k, r.y * k, r.w * k, r.h * k), radius: (e.radius - e.edge) * k, edge: e.edge * k, body, color })
     }
 
+    /// 水に映す端末を、別の絵に描いておく。`welcome` の前に、薄くする指定の外で呼ぶ。
+    pub(super) fn sketch(&mut self, ui: &mut Ui, m: &Model, phase: &Phase) {
+        let s = scape(ui.p.dips(), m.pad);
+        if s.form != Form::Word {
+            self.steps = std::array::from_fn(|i| {
+                let on = matches!(phase, Phase::Waiting) && self.step % 3 == i as u32;
+                ui.go(id(("phone", i)), on as u8 as f32, motion::GUIDE)
+            });
+            ui.p.sketch(s.body.inset(-4.0), || self.phone(ui, m, s.body, phase, self.steps));
+        }
+    }
+
     /// `phase` の画面を描く。前の場面から移るところなら、文字を入れ替える。
     pub(super) fn welcome(&mut self, ui: &mut Ui, m: &Model, phase: &Phase) {
         let (w, h) = ui.p.dips();
@@ -141,36 +153,22 @@ impl Overlay {
         ui.p.fill(Rect::new(0.0, 0.0, w, h), 0.0, t.paper);
         ui.p.fill(water, 0.0, t.water);
         if s.form != Form::Word {
-            let k: [f32; 3] = std::array::from_fn(|i| {
-                let on = matches!(phase, Phase::Waiting) && self.step % 3 == i as u32;
-                ui.go(id(("phone", i)), on as u8 as f32, motion::GUIDE)
-            });
-            // 影は、水のゆれの分だけ段ごとに横へずれる。下ほど粗く、大きくずれて消える
+            let k = self.steps;
+            // 影は、水のゆれに合わせて横へ曲がる。手前(下)ほど波の間が広く、大きくずれて消える
             let deep = if s.form == Form::Tall { 44.0 } else { s.body.h * 0.80 };
             // 波が広がっている間と、つないでいる間は、ゆれが強まる
-            let stir = if ui.still { 0.0 } else { self.waves.iter().map(|v| motion::RIPPLE.after((ui.now - v.at) as f32)).filter(|k| *k > 0.0 && *k < 1.0).map(|k| (1.0 - k) * (k * 8.0).min(1.0)).fold(if matches!(phase, Phase::Connecting(_)) { 0.55 } else { 0.0 }, f32::max) };
+            let busy = matches!(phase, Phase::Connecting(_)) && m.hint != Some(Hint::Broken);
+            let stir = if ui.still { 0.0 } else { self.waves.iter().map(|v| motion::RIPPLE.after((ui.now - v.at) as f32)).filter(|k| *k > 0.0 && *k < 1.0).map(|k| (1.0 - k) * (k * 8.0).min(1.0)).fold(if busy { 0.55 } else { 0.0 }, f32::max) };
             let beat = if stir > 0.0 { (ui.now / 230.0) as f32 } else { 0.0 };
             ui.p.push_clip(water);
-            ui.p.push_fade(0.42);
-            let (mut y, mut tall, mut i) = (0.0f32, 9.0f32, 0);
-            while y < deep {
+            ui.p.mirror(s.horizon, deep, 0.42, |y| {
                 let far = y / deep;
-                let turn = i as f32 * 2.1;
-                let x = (0.35 + 2.6 * far) * turn.sin() + stir * (0.8 + 3.2 * far) * (turn + beat).sin();
-                ui.p.clip(Rect::new(0.0, s.horizon + y, w, tall), || {
-                    ui.p.transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: x, M32: s.horizon * 2.0 });
-                    self.phone(ui, m, s.body, phase, k);
-                    ui.p.transform(Matrix3x2::identity());
-                });
-                y += tall;
-                tall *= 1.22;
-                i += 1;
-            }
-            ui.p.pop_fade(0.42);
+                let turn = std::f32::consts::TAU * 4.5 * far.powf(0.62);
+                let calm = (0.2 + 1.7 * far) * (turn.sin() + 0.45 * (turn * 1.7 + 1.0).sin());
+                calm + stir * (0.6 + 3.4 * far) * (turn * 1.3 - beat).sin()
+            });
             ui.p.pop_clip();
-            ui.p.gradient(Rect::new(0.0, s.horizon, w, deep), 0.0, t.water.a(0.05), t.water);
-            ui.p.fill(Rect::new(0.0, s.horizon + deep - 1.0, w, h), 0.0, t.water);
-            self.water(ui, phase, &s, w);
+            self.water(ui, busy, &s, w);
             // 映像が端末ごと広がっている間は、描かない。戻るときは、着く少し前から下に敷く
             let out = m.phase == Phase::Live && m.feeds.iter().flatten().any(|f| f.rect.is_some());
             let back = self.landing && !ui.still && ui.now - self.phase_at < (motion::LANDED - 40.0) as f64;
@@ -239,7 +237,7 @@ impl Overlay {
     }
 
     /// 水面の波。見つけられたとき、番号が出たとき、つないでいる間、映ったときに広がる。
-    fn water(&mut self, ui: &mut Ui, phase: &Phase, s: &Scape, w: f32) {
+    fn water(&mut self, ui: &mut Ui, busy: bool, s: &Scape, w: f32) {
         let t = ui.t;
         let foot = s.body.x + s.body.w / 2.0;
         let ring = |ui: &Ui, x: f32, r: f32, a: f32, pen: f32| {
@@ -249,7 +247,7 @@ impl Overlay {
             ui.p.transform(Matrix3x2::identity());
         };
         ui.p.push_clip(Rect::new(0.0, s.horizon, w, 4000.0));
-        if matches!(phase, Phase::Connecting(_)) {
+        if busy {
             // 横に案内があるときは、文字に掛かる前に消える広さにする
             let far = s.body.w * 1.1;
             let far = if s.form == Form::Tall { far } else { far.min(s.text.x + 24.0 - foot - s.body.w * 0.42) };
@@ -375,7 +373,7 @@ impl Overlay {
                     p.stroke(b, 6.0 * u, if i == 0 { t.accent } else { t.line }, 1.5 * u);
                 }
             }),
-            Phase::Connecting(_) => p.fade(a, || screens(p, s.x + s.w / 2.0, s.y + s.h / 2.0, (1.7 + 0.2 * a) * u, t.accent, glass)),
+            Phase::Connecting(_) => p.fade(a, || screens(p, s.x + s.w / 2.0, s.y + s.h / 2.0, (1.7 + 0.2 * a) * u, if m.hint == Some(Hint::Broken) { t.soft.a(0.5) } else { t.accent }, glass)),
             _ => {}
         }
         if !m.pad {
@@ -574,7 +572,9 @@ impl Overlay {
     }
 
     fn connecting(&mut self, ui: &mut Ui, m: &Model, name: &str, s: &Scape) {
-        Self::title(ui, s, m.w.t("つないでいます", "Connecting"), name, 48.0);
+        // 映せないと分かったら、つなぐ途中には見せない
+        let label = if m.hint == Some(Hint::Broken) { m.w.t("映せません", "Can’t show this screen") } else { m.w.t("つないでいます", "Connecting") };
+        Self::title(ui, s, label, name, 48.0);
         let (now, more) = match m.hint {
             Some(Hint::Broken) => (m.w.t("この PC では、届いた映像を復号できません", "This PC cannot decode the incoming video"), m.w.t("設定の「映像」で「H.265 を使う」を切るか、別の GPU を選んでください", "In Settings → Video, turn off H.265 or choose another GPU")),
             Some(Hint::Slow) => (m.w.t("映像がまだ届いていません。届かなければ自動で待機に戻ります", "No video yet. This returns to waiting if none arrives"), m.w.t("戻ったら、端末の一覧からもう一度選んでください", "Then choose this PC again on the device")),

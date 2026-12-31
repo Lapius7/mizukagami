@@ -1667,7 +1667,7 @@ pub fn stats_rows(ui: &mut Ui, w: Words, s: &mut Settings, mut place: impl FnMut
         for (i, n) in n.iter().enumerate() {
             let q = split(Rect::new(r.x, r.y + 4.0 + 34.0 * (i / 2) as f32, r.w, 30.0), 2, 6.0)(i % 2);
             let on = s.stats_items >> i & 1 == 1;
-            if ui.icon_label(("st-item", i), q, if on { glyph::CHECK } else { 0 }, n, if on { Look::Plain } else { Look::Quiet }) {
+            if tick(ui, ("st-item", i), q, n, on) {
                 s.stats_items ^= 1 << i;
             }
         }
@@ -1729,6 +1729,30 @@ pub fn check(ui: &mut Ui, key: impl std::hash::Hash, r: Rect, g: u16, name: &str
     let sq = ui.squeeze(k, r, down);
     ui.p.icon(Rect::new(r.x + 12.0, r.y, 16.0, r.h), g, 14.0, c);
     ui.p.text(Rect::new(r.x + 38.0, r.y, r.w - 44.0, r.h), name, Font::new(12.5).weight(500), c);
+    ui.release(sq);
+    ui.focus_ring(k, r, ROUND);
+    hit
+}
+
+/// 四角の印と名前。並べて、出す物を選ぶ。
+pub fn tick(ui: &mut Ui, key: impl std::hash::Hash, r: Rect, name: &str, on: bool) -> bool {
+    let k = id(key);
+    let (over, down, hit) = ui.press(k, r);
+    let o = ui.go(id((k, "o")), on as u8 as f32, motion::TINT);
+    let h = ui.go(id((k, "h")), over as u8 as f32, motion::HOVER);
+    // 印は、ほかの行の文字と左をそろえる。重ねたときの地は、その外まで敷く
+    let r = Rect::new(r.x - 8.0, r.y, r.w + 8.0, r.h);
+    ui.p.fill(r, ROUND, ui.t.hover.a(h));
+    let sq = ui.squeeze(k, r, down);
+    let b = Rect::new(r.x + 8.0, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
+    ui.p.fill(b, 4.0, ui.t.control.mix(ui.t.accent, o));
+    if o < 1.0 {
+        ui.p.stroke(b, 4.0, ui.t.soft.a(0.7 * (1.0 - o)), 1.0);
+    }
+    if o > 0.0 {
+        ui.p.path(&[(b.x + 4.2, b.y + 8.2), (b.x + 7.0, b.y + 11.0), (b.x + 11.8, b.y + 5.4)], false, None, Some((ui.t.on_accent.a(o), 1.6)));
+    }
+    ui.p.text(Rect::new(b.right() + 10.0, r.y, r.right() - b.right() - 14.0, r.h), name, Font::new(13.0), ui.t.soft.mix(ui.t.ink, o));
     ui.release(sq);
     ui.focus_ring(k, r, ROUND);
     hit

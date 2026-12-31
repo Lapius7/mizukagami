@@ -13,6 +13,8 @@ pub struct Overlay {
     pub cmds: Vec<Cmd>,
     last_move: f64,
     last_at: (f32, f32),
+    /// 3 つの手順の、見えている度合い。
+    pub(super) steps: [f32; 3],
     pub(super) step: u32,
     pub(super) step_at: f64,
     drag: Option<Drag>,
@@ -75,6 +77,7 @@ impl Overlay {
             cmds: vec![],
             last_move: -1e9,
             last_at: (0.0, 0.0),
+            steps: [0.0; 3],
             step: 0,
             step_at: 0.0,
             drag: None,
@@ -190,6 +193,7 @@ impl Overlay {
             if let Some(v) = self.veil.clone() {
                 let a = if ui.still { 0.0 } else { 1.0 - motion::VEIL.after((now - self.phase_at) as f32) };
                 if a > 0.0 {
+                    self.sketch(ui, m, &v);
                     ui.p.push_fade(a);
                     self.welcome(ui, m, &v);
                     ui.p.pop_fade(a);
@@ -207,6 +211,7 @@ impl Overlay {
                 shown = true;
             }
         } else {
+            self.sketch(ui, m, &m.phase.clone());
             let a = if self.from_live && !ui.still { motion::VEIL.after((now - self.phase_at) as f32) } else { 1.0 };
             if a < 1.0 {
                 ui.p.push_fade(a);
