@@ -353,6 +353,10 @@ pub struct Settings {
     pub height: u32,
     pub fps: u32,
     pub hevc: bool,
+    /// 切り分け用の印。設定画面には出さない。
+    pub trial: String,
+    /// 音が届かないときに知らせる。
+    pub sound_notice: bool,
     pub gpu: String,
     pub smooth: bool,
     pub scaling: Scaling,
@@ -519,6 +523,8 @@ impl Settings {
             height: s.get::<u32>("height", 1080).clamp(240, 8192),
             fps: s.get::<u32>("fps", 60).clamp(10, 240),
             hevc: s.get("hevc", true),
+            trial: s.str("trial", ""),
+            sound_notice: s.get("sound_notice", true),
             gpu: s.str("gpu", ""),
             smooth: s.get("smooth", false),
             scaling: s.get("scaling", Scaling::default()),
@@ -593,6 +599,10 @@ impl Settings {
         s.set("height", self.height);
         s.set("fps", self.fps);
         s.set("hevc", self.hevc);
+        if !self.trial.is_empty() {
+            s.set("trial", &self.trial);
+        }
+        s.set("sound_notice", self.sound_notice);
         s.set("gpu", &self.gpu);
         s.set("smooth", self.smooth);
         s.set("scaling", self.scaling.key());

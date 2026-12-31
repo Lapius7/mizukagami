@@ -22,6 +22,8 @@ pub struct Profile {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// 切り分け用に、名乗り方や応答を変える印。普段は空。
+    pub trial: String,
 }
 
 impl Profile {
@@ -130,8 +132,10 @@ impl Profile {
             .set("maxFPS", self.fps as u64)
             .set("overscanned", false)
             .set("features", 14u64);
-        d.set("audioLatencies", vec![latency(100), latency(101)])
-            .set("audioFormats", vec![format(100), format(101)])
+        // 端末が実際に開くのは 96 番。既定は UxPlay と同じ 100 と 101 だけ
+        let kinds: &[u64] = if self.trial.contains("audio96") { &[96, 100, 101] } else { &[100, 101] };
+        d.set("audioLatencies", kinds.iter().map(|t| latency(*t)).collect::<Vec<_>>())
+            .set("audioFormats", kinds.iter().map(|t| format(*t)).collect::<Vec<_>>())
             .set("displays", vec![disp]);
         d
     }

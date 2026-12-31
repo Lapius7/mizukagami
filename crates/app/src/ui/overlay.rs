@@ -829,7 +829,7 @@ impl Overlay {
             }
         }
         // 操作部を出したときだけ見せる、控えめな案内。音のない場面とは区別できないので、言い切らない
-        if m.feeds.iter().flatten().any(|f| f.quiet && !f.muted) {
+        if m.feeds.iter().flatten().any(|f| f.quiet && !f.muted) && !m.toasts.iter().any(|t| matches!(t.action, Some((_, Cmd::Again(_))))) {
             let f = Font::new(12.5).weight(500);
             let (long, short) = (words.t("端末から音が届いていません。鳴るはずの場面なら、つなぎ直すと戻ります", "No sound from the device. If there should be some, reconnect"), words.t("音が届いていません", "No sound"));
             let s = if ui.p.measure(long, f, 2000.0).0 + 64.0 <= w { long } else { short };
@@ -1039,7 +1039,10 @@ impl Overlay {
             let bw = t.action.as_ref().map_or(0.0, |b| ui.p.measure(&b.0, f, 300.0).0 + 28.0);
             let tw = ui.p.measure(&t.text, f, 2000.0).0.min(w - 24.0 - 58.0 - bw);
             let bw_all = tw + 58.0 + bw;
-            let r = Rect::new(x0 + ((w - bw_all) / 2.0).round(), y - (1.0 - a) * 10.0, bw_all, 42.0);
+            // 収まらない文は折り返す
+            let long = ui.p.measure(&t.text, f, 2000.0).0 > tw;
+            let h = if long { (ui.p.measure(&t.text, f.wrap(), tw).1.min(f.line() * 4.0) + 22.0).ceil().max(42.0) } else { 42.0 };
+            let r = Rect::new(x0 + ((w - bw_all) / 2.0).round(), y - (1.0 - a) * 10.0, bw_all, h);
             ui.p.push_fade(a);
             ui.p.shadow(r, 12.0, 10.0, 0.22);
             ui.p.fill(r, 12.0, rgb(0x16201F));
@@ -1049,15 +1052,19 @@ impl Overlay {
                 Tone::Bad => (glyph::WARN, ui.t.danger),
             };
             ui.p.icon(Rect::new(r.x + 14.0, r.y, 18.0, r.h), g, 14.0, c);
-            ui.p.text(Rect::new(r.x + 42.0, r.y, tw + 4.0, r.h), &t.text, f, ui.t.ink);
+            if long {
+                ui.p.text(Rect::new(r.x + 42.0, r.y + 11.0, tw, r.h - 22.0), &t.text, f.wrap(), ui.t.ink);
+            } else {
+                ui.p.text(Rect::new(r.x + 42.0, r.y, tw + 4.0, r.h), &t.text, f, ui.t.ink);
+            }
             if let Some((s, c)) = &t.action {
-                let q = Rect::new(r.right() - bw - 6.0, r.y + 5.0, bw, 32.0);
+                let q = Rect::new(r.right() - bw - 6.0, r.y + ((h - 32.0) / 2.0).round(), bw, 32.0);
                 if ui.button(("toast-b", t.id), q, s, Look::Quiet) {
                     self.cmds.push(c.clone());
                 }
             }
             ui.p.pop_fade(a);
-            y += 50.0 * a;
+            y += (h + 8.0) * a;
         }
         any
     }

@@ -315,6 +315,10 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     };
     go("live-idle", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), none());
     go("live-bar", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), hover(500.0, 200.0));
+    let mute = |m: &mut Model| m.toasts = vec![Toast { id: 1, text: format!("iPad{}", m.w.t(" から音が届いていません。音が出るはずなら、つなぎ直してください", " is sending no sound. If you expect some, reconnect it")), tone: Tone::Info, action: Some((m.w.t("つなぎ直す", "Reconnect").into(), Cmd::Again(1))), until: 1e18 }];
+    go("live-void", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); mute(m); }), hover(500.0, 200.0));
+    go("live-void-small", (420.0, 620.0), 1.0, LIGHT, with(true, &|m| { one(m); mute(m); }), hover(200.0, 200.0));
+    go("live-void-small-en", (420.0, 620.0), 1.0, DARK, with(false, &|m| { one(m); mute(m); }), hover(200.0, 200.0));
     go("live-quiet", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.feeds[0].as_mut().unwrap().quiet = true; }), hover(500.0, 200.0));
     go("live-bar-hover", (1120.0, 518.0), 1.5, LIGHT, with(true, &one), hover(590.0, 480.0));
     go("live-rec-stats", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); m.stats = true; m.rec = Some(Recording { secs: 754, waiting: false, paused: false, bytes: 312 << 20, raw: false }); m.toasts = vec![Toast { id: 1, text: "静止画を保存しました".into(), tone: Tone::Good, action: Some(("フォルダーを開く".into(), Cmd::Close)), until: 1e9 }]; }), hover(500.0, 200.0));

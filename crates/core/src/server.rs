@@ -15,7 +15,7 @@ use crate::rtsp::{Conn, Request, Response};
 use crate::srp::Srp;
 use crate::{aac_eld, alac};
 use socket2::{SockRef, TcpKeepalive};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -107,6 +107,8 @@ pub trait Sink: Send + Sync {
     fn audio_start(&self, format: AudioFormat);
     /// 左右交互の 44.1kHz。`ts` は端末側で鳴る時刻をこちらの時計に直したもの。
     fn audio_pcm(&self, pcm: &[f32], ts: Option<u64>);
+    /// 中身のない印だけのパケットが届いた。`open` は口が開いてからの時間。
+    fn audio_empty(&self, _open: Duration) {}
     fn audio_flush(&self) {}
     fn audio_stop(&self);
     fn audio_lost(&self) {}
@@ -396,6 +398,8 @@ struct State<'a> {
     filmed: Option<[u8; 32]>,
     owner: Option<[u8; 32]>,
     no: u32,
+    /// 直前の要求(生存確認を除く)。
+    asked: VecDeque<(Instant, &'static str)>,
 }
 
 fn serve(stream: TcpStream, peer: SocketAddr, no: u32, sh: &Shared, last: &mut &'static str) -> io::Result<()> {
@@ -425,6 +429,7 @@ fn serve(stream: TcpStream, peer: SocketAddr, no: u32, sh: &Shared, last: &mut &
         filmed: None,
         owner: None,
         no,
+        asked: VecDeque::new(),
     };
     let mut conn = Conn::new(stream);
     let result = loop {
@@ -468,11 +473,13 @@ fn serve(stream: TcpStream, peer: SocketAddr, no: u32, sh: &Shared, last: &mut &
             resp.headers.push(("CSeq", c.chars().take(32).filter(|c| c.is_ascii_graphic()).collect()));
         }
         resp.headers.push(("Server", format!("AirTunes/{}", crate::airplay::SOURCE_VERSION)));
+        let t = Instant::now();
         st.handle(&r, &mut resp);
+        let took = t.elapsed();
         if r.method != "RECORD" {
             resp.headers.push(("Audio-Jack-Status", "connected; type=digital".into()));
         }
-        *last = st.trace(&r, &resp);
+        *last = st.trace(&r, &resp, took);
         if resp.close {
             resp.headers.push(("Connection", "close".into()));
         }
@@ -493,7 +500,7 @@ impl State<'_> {
     }
 
     /// どこまで進んだかを追えるように残す。番地や名前が入る URL と本文は書かない。
-    fn trace(&self, r: &Request, out: &Response) -> &'static str {
+    fn trace(&mut self, r: &Request, out: &Response, took: Duration) -> &'static str {
         const KNOWN: &[&str] = &["/info", "/pair-setup", "/pair-verify", "/pair-pin-start", "/pair-setup-pin", "/fp-setup", "/feedback", "/command", "/audioMode"];
         const METHODS: &[&str] = &["GET", "POST", "OPTIONS", "SETUP", "RECORD", "GET_PARAMETER", "SET_PARAMETER", "FLUSH", "TEARDOWN"];
         let path = KNOWN.iter().find(|k| r.url.split('?').next() == Some(k)).copied().unwrap_or("");
@@ -508,6 +515,19 @@ impl State<'_> {
             more = bplist::parse(&r.body).map_or(" unreadable".into(), |q| format!(" {}", q.outline()));
         } else if method == "SET_PARAMETER" {
             more = format!(" volume={:.1}", self.volume);
+        } else if method == "RECORD" {
+            more = out.headers.iter().filter(|h| h.0.starts_with("Audio-")).map(|h| format!(" {}={}", h.0, h.1.split(';').next().unwrap_or(""))).collect();
+        }
+        if took >= Duration::from_millis(5) {
+            more.push_str(&format!(" took {} ms", took.as_millis()));
+        }
+        // 音が出ないときに、直前に何があったかを見る
+        self.asked.push_back((Instant::now(), if path.is_empty() { method } else { path }));
+        if self.asked.len() > 6 {
+            self.asked.pop_front();
+        }
+        if let Some((_, a)) = self.session.as_ref().and_then(|s| s.audio.as_ref()) {
+            a.lock().unwrap().asked = self.asked.iter().copied().collect();
         }
         self.log(&format!("rtsp {} {method} {path} body={} -> {} body={}{more}", self.no, r.body.len(), out.status.0, out.body.len()));
         if path.is_empty() {
@@ -847,6 +867,10 @@ impl State<'_> {
             self.bare = Instant::now();
             // どちらかが残っていれば、接続は続ける
             out.close = s.audio.is_none() && s.video.is_none();
+            // UxPlay は、音声だけを閉じるときにもこの見出しを付ける(接続は続く)
+            if !out.close && self.sh.profile.read().unwrap().trial.contains("close") {
+                out.headers.push(("Connection", "close".into()));
+            }
         }
         self.ended = out.close;
     }
@@ -998,7 +1022,15 @@ struct Audio {
     tag: String,
     host: Arc<dyn Host>,
     seen: Heard,
+    /// 直前の要求。
+    asked: Vec<(Instant, &'static str)>,
+    /// 中身のない印だけが続いている区間の、始まりと数。
+    void: Option<(Instant, u64, bool)>,
+    voids: u32,
 }
+
+/// これより短い空の区間は、記録に残さない。
+const VOID: Duration = Duration::from_secs(1);
 
 /// 音声がどこまで届いたかの数え上げ。音が出ないときに、届いていないのか、
 /// 中身がないのか、こちらで捨てたのかを見分ける。
@@ -1045,6 +1077,32 @@ impl Audio {
             out: vec![],
             pcm: vec![],
             last: None,
+            asked: vec![],
+            void: None,
+            voids: 0,
+        }
+    }
+    /// 中身のない印だけの区間を数える。始まりから 1 秒続いたときと、終わったときに記録する。
+    fn hollow(&mut self, empty: u64, filled: bool) {
+        let now = Instant::now();
+        if filled {
+            if let Some((t, n, _)) = self.void.take().filter(|v| v.2) {
+                self.tell(&format!("empty packets ended after {:.3} s, {n} of them", (now - t).as_secs_f64()));
+            }
+        } else if empty > 0 {
+            let (t, n, told) = self.void.unwrap_or((now, 0, false));
+            let tell = !told && now - t >= VOID && self.voids < 30;
+            self.void = Some((t, n + empty, told || tell));
+            if tell {
+                self.voids += 1;
+                let asked: Vec<String> = self.asked.iter().map(|a| format!("{} {:.2} s ago", a.1, a.0.elapsed().as_secs_f64())).collect();
+                let clock = if self.clock.seen() == 0 { "never answered".into() } else { format!("rtt {:.1} ms", self.clock.rtt_ns() as f64 / 1e6) };
+                let s = format!("only empty packets since {:.3} s, frames so far {}, sync {}, clock {clock}, requests: {}", (t - self.seen.start).as_secs_f64(), self.seen.frames, self.seen.sync, asked.join(", "));
+                self.tell(&s);
+            }
+            if self.seen.frames == 0 {
+                self.sink.audio_empty(self.seen.start.elapsed());
+            }
         }
     }
     fn tell(&self, s: &str) {
@@ -1086,7 +1144,9 @@ impl Audio {
     }
     fn packet(&mut self, pkt: &[u8]) {
         let mut out = std::mem::take(&mut self.out);
+        let empty = self.order.empty;
         self.order.push(pkt, &mut out);
+        self.hollow(self.order.empty - empty, out.iter().any(|o| matches!(o, Out::Frame { .. })));
         for o in out.drain(..) {
             self.pcm.clear();
             let mut ts = None;
@@ -1199,7 +1259,11 @@ fn audio_data(
             }
         }
     }
-    a.lock().unwrap().report(true);
+    let mut a = a.lock().unwrap();
+    if let Some((t, n, _)) = a.void.take().filter(|v| v.2) {
+        a.tell(&format!("closed while empty for {:.3} s, {n} of them", t.elapsed().as_secs_f64()));
+    }
+    a.report(true);
 }
 
 fn audio_control(ctl: UdpSocket, peer: IpAddr, a: Arc<Mutex<Audio>>, stop: Arc<AtomicBool>) {
@@ -1214,7 +1278,9 @@ fn audio_control(ctl: UdpSocket, peer: IpAddr, a: Arc<Mutex<Audio>>, stop: Arc<A
                     a.sync = Some((rtp, ntp::wall_to_ns(t)));
                     a.seen.sync += 1;
                     if a.seen.sync == 1 {
-                        a.tell("first sync");
+                        let lead = u32::from_be_bytes(b[16..20].try_into().unwrap()).wrapping_sub(rtp) as i32;
+                        let s = format!("first sync, kind {:02x}, lead {lead} samples, clock ready {}", b[0], a.clock.seen() != 0);
+                        a.tell(&s);
                     }
                 }
                 0x56 if n > 16 => {

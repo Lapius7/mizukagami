@@ -165,6 +165,10 @@ impl Voice {
         let s = self.clone();
         *self.thread.lock().unwrap() = std::thread::Builder::new().name("voice".into()).spawn(move || s.run()).ok();
     }
+    /// 止めるよう伝えるだけで、鳴り終わりを待たない。次に始めるときに待つ。
+    pub fn end(&self) {
+        self.stop.store(true, Relaxed);
+    }
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);
         if let Some(t) = self.thread.lock().unwrap().take() {
@@ -214,6 +218,8 @@ impl Voice {
                 }
             }
         }
+        self.peak.store(0, Relaxed);
+        self.level.iter().for_each(|l| l.store(0, Relaxed));
     }
 
     /// 止めるときも、いきなり切らずに下げてから終える。

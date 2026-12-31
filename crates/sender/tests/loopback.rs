@@ -21,6 +21,7 @@ struct Seen {
     video_stopped: bool,
     pcm: Vec<f32>,
     ts: Vec<Option<u64>>,
+    empty: Vec<Duration>,
     lost: u32,
     volume: f32,
     clock: Option<Arc<Clock>>,
@@ -57,6 +58,9 @@ impl Sink for Tap {
         let mut s = self.0.lock().unwrap();
         s.pcm.extend_from_slice(pcm);
         s.ts.push(ts);
+    }
+    fn audio_empty(&self, open: Duration) {
+        self.0.lock().unwrap().empty.push(open);
     }
     fn audio_stop(&self) {}
     fn audio_lost(&self) {
@@ -116,6 +120,7 @@ fn start(pin: bool) -> (Server, Arc<Desk>, SocketAddr) {
         public_key: id.public(),
         pin,
         hevc: true,
+        trial: String::new(),
         width: 1920,
         height: 1080,
         fps: 60,
@@ -431,6 +436,56 @@ fn audio_keeps_playing_after_it_is_reopened() {
         assert!(end.contains(&format!("packets {} (empty {empty} ", (empty + u.len()) * times)), "{end}");
         assert!(end.contains(&format!("decoded {} failed 0 lost 0", u.len())), "{end}");
         assert!(l.contains("audioMode=measurement") && l.contains("first sound") && !l.contains("Phone 1") && !l.contains("127.0.0.1"));
+    }
+}
+
+/// 端末がつないだ直後に行う並び。開く → 空 → 閉じる → 開く → 空だけ、または空のあとに中身。
+#[test]
+fn empty_audio_is_told_until_sound_arrives() {
+    let u = units(include_bytes!("../../core/tests/data/mix-eld-480.lp"));
+    for sound in [true, false] {
+        let (_s, d, a) = start(false);
+        let mut k = client(a, 1);
+        k.open(&mut || None, 3).unwrap();
+        let mut v = k.video().unwrap();
+        k.record().unwrap();
+        send(&mut v, &wide());
+        let blank = |au: &mut Audio, n: usize| {
+            au.sync(uptime()).unwrap();
+            for _ in 0..n {
+                let p = au.make_empty();
+                (0..3).for_each(|_| au.send(&p).unwrap());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut old = k.audio(8, 480).unwrap();
+        k.audio_mode().unwrap();
+        blank(&mut old, 20);
+        let t = Instant::now();
+        k.teardown(&[96]).unwrap();
+        assert!(t.elapsed() < Duration::from_millis(40), "閉じる要求にすぐ答える: {:?}", t.elapsed());
+        let mut new = k.audio(8, 480).unwrap();
+        blank(&mut new, 130);
+        let t = d.sources.lock().unwrap()[0].clone();
+        wait("空の知らせ", || t.0.lock().unwrap().empty.last().is_some_and(|o| *o > Duration::from_secs(1)));
+        if sound {
+            for x in &u[..30] {
+                let p = new.make(x);
+                new.send(&p).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            wait("音", || t.0.lock().unwrap().pcm.len() == 30 * 960);
+            // 一度中身が来た後の空は、音のない場面なので知らせない
+            let n = t.0.lock().unwrap().empty.len();
+            blank(&mut new, 5);
+            assert_eq!(t.0.lock().unwrap().empty.len(), n);
+        }
+        k.teardown(&[96]).unwrap();
+        wait("記録", || d.log.lock().unwrap().iter().any(|l| l.starts_with("audio 1.2 at") && l.contains("end, ")));
+        let l = d.log.lock().unwrap().join("\n");
+        let only = l.lines().find(|l| l.contains("only empty packets since")).unwrap();
+        assert!(only.starts_with("audio 1.2") && only.contains("SETUP") && only.contains("TEARDOWN") && only.contains("/audioMode"), "{only}");
+        assert_eq!((l.contains("empty packets ended after"), l.contains("closed while empty")), (sound, !sound), "{l}");
     }
 }
 

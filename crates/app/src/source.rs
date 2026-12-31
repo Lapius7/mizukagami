@@ -140,6 +140,8 @@ pub struct Source {
     pub sound_open: AtomicBool,
     /// 最後に音(無音を除く)が届いた、または口が開いた時刻。
     pub sound_at: AtomicU64,
+    /// 口が開いてから、中身のない印だけが届いている間の、開いた時刻。中身が届いたら 0。
+    pub void_since: AtomicU64,
     gop: Mutex<Gop>,
     pub keep_gop: AtomicBool,
     raw: Mutex<Option<Arc<Raw>>>,
@@ -176,6 +178,7 @@ impl Source {
             voice: Voice::new(output),
             sound_open: AtomicBool::new(false),
             sound_at: AtomicU64::new(0),
+            void_since: AtomicU64::new(0),
             gop: Mutex::default(),
             keep_gop: AtomicBool::new(false),
             raw: Mutex::default(),
@@ -283,7 +286,7 @@ impl Source {
                     if let Some(d) = &mut dec {
                         d.set_info(&c.info);
                     }
-                    head = Some(c.annexb());
+                    head = Some(c.for_decoder());
                     cfg = Some(c);
                 }
                 Item::Packet(p) => {
@@ -369,7 +372,7 @@ pub struct Port(pub Arc<Source>);
 
 impl Sink for Port {
     fn video_config(&self, cfg: Arc<VideoConfig>) {
-        log(format!("config: {} {}x{} full={} matrix={}", cfg.codec.name(), cfg.info.width, cfg.info.height, cfg.info.full_range, cfg.info.matrix));
+        log(format!("config: {} {}x{} full={} matrix={}{}", cfg.codec.name(), cfg.info.width, cfg.info.height, cfg.info.full_range, cfg.info.matrix, cfg.order()));
         {
             let mut g = self.0.gop.lock().unwrap();
             *g = Gop::default();
@@ -419,11 +422,21 @@ impl Sink for Port {
         if self.0.sound_at.load(Relaxed) == 0 {
             self.0.sound_at.store(now_ns(), Relaxed);
         }
+        self.0.void_since.store(0, Relaxed);
         self.0.sound_open.store(true, Relaxed);
         self.0.voice.start();
     }
+    fn audio_empty(&self, open: Duration) {
+        self.0.heard_at.store(now_ns(), Relaxed);
+        if self.0.void_since.load(Relaxed) == 0 {
+            self.0.void_since.store(now_ns().saturating_sub(open.as_nanos() as u64).max(1), Relaxed);
+        }
+    }
     fn audio_pcm(&self, pcm: &[f32], ts: Option<u64>) {
         let v = &self.0.voice;
+        if self.0.void_since.swap(0, Relaxed) != 0 {
+            (self.0.notify)();
+        }
         v.feed(pcm);
         self.0.heard_at.store(now_ns(), Relaxed);
         if pcm.iter().any(|x| x.abs() > 0.0005) {
@@ -441,8 +454,10 @@ impl Sink for Port {
     }
     fn audio_stop(&self) {
         self.0.sound_open.store(false, Relaxed);
+        self.0.void_since.store(0, Relaxed);
         log(format!("sound: {}", self.0.voice.flow()));
-        self.0.voice.stop();
+        // 鳴り終わりを待つと、端末への返事がその分だけ遅れる
+        self.0.voice.end();
     }
     fn audio_lost(&self) {
         self.0.stats.audio_lost.fetch_add(1, Relaxed);

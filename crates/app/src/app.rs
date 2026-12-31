@@ -603,6 +603,8 @@ pub struct App {
     links: (u32, f64),
     paired: f64,
     heard: Heard,
+    /// 音が届かないと知らせた端末。
+    told: Vec<u64>,
     stage: Arc<Stage>,
     /// 重ねた窓に描く物。
     ui: Ui,
@@ -898,10 +900,10 @@ pub fn run(o: Opts) {
         let key = Identity::from_seed(&set.seed);
         let hevc = set.hevc && crate::decode::has_hevc();
         let (pw, ph, fps) = ask(&set);
-        log(format!("asking for {pw}x{ph} at {fps} fps, h265={hevc}, pin={}", set.pin.key()));
+        log(format!("asking for {pw}x{ph} at {fps} fps, h265={hevc}, pin={}{}", set.pin.key(), if set.trial.is_empty() { String::new() } else { format!(", trial={}", set.trial) }));
         let id = set.device_id;
         let pi = format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4000-8000-{}", id[0], id[1], id[2], id[3], id[4], id[5], id.map(|b| format!("{b:02x}")).concat());
-        let profile = Arc::new(RwLock::new(Profile { name: set.name.clone(), device_id: id, pi, public_key: key.public(), pin: set.pin != Pin::Off, hevc, width: pw, height: ph, fps }));
+        let profile = Arc::new(RwLock::new(Profile { name: set.name.clone(), device_id: id, pi, public_key: key.public(), pin: set.pin != Pin::Off, hevc, width: pw, height: ph, fps, trial: set.trial.clone() }));
         let wake = Arc::new(Event::new());
         let desk = Arc::new(Desk {
             hwnd: hwnd.0 as isize,
@@ -997,6 +999,7 @@ pub fn run(o: Opts) {
             links: (0, 0.0),
             paired: -1e9,
             heard: Heard::default(),
+            told: vec![],
             stage,
             ui: Ui::new(painter, LIGHT),
             page: Ui::new(page, LIGHT),
@@ -1917,6 +1920,7 @@ impl App {
                 }
             }
         }
+        self.unheard();
         let end = self.set.hold as f64 * 1000.0;
         let Some(i) = self.sources.iter().position(|s| s.over() && self.lost.get(&s.key).is_some_and(|t| now - t > end)) else { return };
         let s = self.sources.remove(i);
@@ -1935,6 +1939,29 @@ impl App {
         }
         self.voices();
         self.awake();
+    }
+
+    /// 音声の口は開いたのに中身のない印しか届かないとき、端末ごとに 1 回だけ知らせる。
+    /// もともと音のない画面とは区別できないので、言い切らない。音が届いたらすぐ消す。
+    fn unheard(&mut self) {
+        let n = self.m.toasts.len();
+        let still = |s: &Arc<Source>| !s.over() && s.void_since.load(Relaxed) != 0;
+        let src = &self.sources;
+        self.m.toasts.retain(|t| !matches!(t.action, Some((_, Cmd::Again(k))) if !src.iter().any(|s| s.key == k && still(s))));
+        self.dirty |= self.m.toasts.len() != n;
+        let late = |s: &Arc<Source>| still(s) && now_ns().saturating_sub(s.void_since.load(Relaxed)) >= 5_000_000_000;
+        let Some(i) = (0..self.sources.len()).find(|i| late(&self.sources[*i]) && !self.told.contains(&self.sources[*i].key) && !self.muted(*i)) else { return };
+        let (key, name) = (self.sources[i].key, self.sources[i].device.name.clone());
+        self.told.push(key);
+        log(format!("source {} has sent only empty audio for 5 s, notice {}", self.sources[i].id, self.set.sound_notice));
+        if self.set.sound_notice {
+            let w = self.m.w;
+            let s = format!("{name}{}", w.t(" から音が届いていません。音が出るはずなら、つなぎ直してください", " is sending no sound. If you expect some, reconnect it"));
+            self.toast(s, Tone::Info, Some((w.t("つなぎ直す", "Reconnect").into(), Cmd::Again(key))));
+            if let Some(t) = self.m.toasts.last_mut() {
+                t.until += 7000.0;
+            }
+        }
     }
 
     /// 映している間は、画面を消さない。
@@ -2421,6 +2448,19 @@ impl App {
                     n.server.disconnect(s.id);
                 }
             }
+            Cmd::Again(key) => {
+                if let Some(i) = self.sources.iter().position(|s| s.key == key && !s.over()) {
+                    log("reconnect asked from the sound notice");
+                    self.run(Cmd::Disconnect(i));
+                    self.m.toasts.retain(|t| !matches!(t.action, Some((_, Cmd::Again(_)))));
+                    let w = self.m.w;
+                    let s = w.t("端末の「画面ミラーリング」で、もう一度この PC を選んでください", "Choose this PC again in Screen Mirroring on the device");
+                    self.toast(s.into(), Tone::Info, None);
+                    if let Some(t) = self.m.toasts.last_mut() {
+                        t.until += 7000.0;
+                    }
+                }
+            }
             Cmd::CancelPin => {
                 self.pin = None;
                 if let Some(n) = &self.net {
@@ -2735,6 +2775,11 @@ impl App {
                 Some("copy") => Pro::Copy(n[0] as u32),
                 _ => Pro::Use(n[0] as u32),
             }),
+            "again" => {
+                if let Some(k) = self.sources.first().map(|s| s.key) {
+                    self.run(Cmd::Again(k));
+                }
+            }
             "drop" => self.run(Cmd::Disconnect(n[0] as usize)),
             "close" => self.close(),
             "tray" => self.appear(true),

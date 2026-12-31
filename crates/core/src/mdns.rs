@@ -501,6 +501,7 @@ mod tests {
             public_key: [7; 32],
             pin: true,
             hevc: true,
+            trial: String::new(),
             width: 1920,
             height: 1080,
             fps: 60,

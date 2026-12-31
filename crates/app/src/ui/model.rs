@@ -259,6 +259,8 @@ pub enum Cmd {
     /// 操作パネルの面を開く。
     Tab(Tab),
     Disconnect(usize),
+    /// 音が届かない端末をいったん切り、選び直してもらう。
+    Again(u64),
     Open(std::path::PathBuf),
     Minimize,
     Maximize,

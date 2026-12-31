@@ -427,7 +427,7 @@ impl Prefs {
         let d = &self.first;
         match self.page {
             Page::Picture => (s.quality, s.width, s.height, s.fps, s.hevc, s.smooth, s.scaling, s.gpu) = (d.quality, d.width, d.height, d.fps, d.hevc, d.smooth, d.scaling, d.gpu.clone()),
-            Page::Sound => (s.output, s.master, s.buffer, s.sub_muted) = (d.output.clone(), d.master, d.buffer, d.sub_muted),
+            Page::Sound => (s.output, s.master, s.buffer, s.sub_muted, s.sound_notice) = (d.output.clone(), d.master, d.buffer, d.sub_muted, d.sound_notice),
             Page::Two => (s.arrange, s.wipe, s.styles) = (d.arrange, d.wipe, d.styles),
             Page::Window => (s.shape, s.back, s.back_color, s.frameless, s.topmost, s.keep_place, s.monitor, s.hide_after) = (d.shape, d.back, d.back_color, d.frameless, d.topmost, d.keep_place, d.monitor.clone(), d.hide_after),
             Page::Connect => (s.pin, s.adapter, s.port, s.hold) = (d.pin, d.adapter.clone(), d.port, d.hold),
@@ -598,6 +598,11 @@ impl Prefs {
         if let Some((q, _)) = r.row(ui, w.t("2台目は消音で始める", "Start the second device muted"), w.t("一度でも音を出した端末は、次から前の状態に従います", "Devices you have unmuted keep their own setting"), 60.0, None) {
             if ui.toggle("sub-muted", q, s.sub_muted) {
                 s.sub_muted = !s.sub_muted;
+            }
+        }
+        if let Some((q, _)) = r.row(ui, w.t("音が届かないときに知らせる", "Tell me when no sound arrives"), w.t("つないで5秒たっても届かなければ、1回だけ知らせます", "Once per device, if nothing is heard 5 seconds after it connects"), 60.0, None) {
+            if ui.toggle("sound-notice", q, s.sound_notice) {
+                s.sound_notice = !s.sound_notice;
             }
         }
         self.link(ui, w, r, w.t("端末ごとの音量、左右、ずれ", "Volume, balance and timing per device"), w.t("目盛りを見ながら変えます", "Adjust while watching the meters"), Tab::Sound);

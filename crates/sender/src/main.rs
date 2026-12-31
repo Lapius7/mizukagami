@@ -89,16 +89,48 @@ fn main() {
     let at = std::thread::spawn({
         let (loss, jitter) = (num("--loss", 0.0), num("--jitter", 0.0));
         // `--remake 秒`: 別のアプリへ切り替えたときのように、音の通り道だけを何度も作り直す
-        let (remake, c) = (num("--remake", 0.0), c.clone());
+        let (remake, c, opt) = (num("--remake", 0.0), c.clone(), get("--open"));
         move || {
             let Some((a, u)) = &mut audio else { return };
             a.answer_resends();
             let mut seed = 1u32;
             let (mut made, mut fresh, mut turns) = (now_ns(), false, 0usize);
+            // `--open 閉じるまで:開くまで:中身が来るまで`(秒): 端末がつないだ直後に行う、開く → 空 → 閉じる → 開く → 空 → 中身。
+            // 3 つ目を負にすると、空のまま続ける。1 つ目を 0 にすると、開き直さない
+            let begin = opt.map(|v| v.split(':').map(|x| x.parse::<f64>().unwrap()).collect::<Vec<_>>());
+            let mut filled = 0u64;
+            if let Some(b) = &begin {
+                let blank = |a: &mut Audio, till: u64| {
+                    let mut t = now_ns();
+                    let _ = a.sync(t + CLOCK_SHIFT);
+                    while t < till {
+                        until(t);
+                        let p = a.make_empty();
+                        (0..3).for_each(|_| drop(a.send(&p)));
+                        t += 480 * 1_000_000_000 / 44100;
+                    }
+                };
+                let secs = |v: f64| (v * 1e9) as u64;
+                if b[0] > 0.0 {
+                    c.lock().unwrap().audio_mode().unwrap();
+                    blank(a, now_ns() + secs(b[0]));
+                    c.lock().unwrap().teardown(&[96]).unwrap();
+                    std::thread::sleep(Duration::from_secs_f64(b[1]));
+                    *a = c.lock().unwrap().audio(8, 480).unwrap();
+                    a.answer_resends();
+                }
+                let till = if b[2] < 0.0 { end } else { now_ns() + secs(b[2]) };
+                blank(a, till);
+                filled = till;
+                fresh = true;
+            }
             for i in 0u64.. {
                 let t = start + i * 480 * 1_000_000_000 / 44100;
                 if t > end {
                     break;
+                }
+                if t < filled {
+                    continue;
                 }
                 if remake > 0.0 && t > made && (t - made) as f64 > remake * 1e9 {
                     let mut c = c.lock().unwrap();

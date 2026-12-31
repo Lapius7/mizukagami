@@ -379,6 +379,12 @@ impl Client {
         self.request("POST", "/feedback", "", &[]).map(|_| ())
     }
 
+    pub fn audio_mode(&mut self) -> io::Result<()> {
+        let mut d = Value::dict();
+        d.set("audioMode", "default");
+        self.request("POST", "/audioMode", PLIST, &bplist::write(&d)).map(|_| ())
+    }
+
     pub fn teardown(&mut self, streams: &[u64]) -> io::Result<()> {
         let mut d = Value::dict();
         if !streams.is_empty() {
