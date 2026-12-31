@@ -87,6 +87,7 @@ fn main() {
             if a.iter().any(|x| x == "--icon") {
                 return ui::gallery::icons(&gpu, std::path::Path::new(&dir));
             }
+            let _ = ui::gallery::PICTURES.set(["--gallery-main", "--gallery-sub"].map(|k| get(k).map(Into::into)));
             ui::gallery::run(&gpu, std::path::Path::new(&dir), &get("--only").unwrap_or_default());
             return;
         }

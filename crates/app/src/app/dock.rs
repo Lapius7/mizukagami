@@ -373,6 +373,7 @@ impl App {
                 Ask::OpenFolder => self.run(Cmd::OpenFolder),
                 Ask::PickImage => self.run(Cmd::PickImage),
                 Ask::Log => self.run(Cmd::Open(self.o.dir.clone())),
+                Ask::Source => self.run(Cmd::Open(receiver_core::brand::SOURCE.into())),
                 Ask::License => {
                     let p = self.o.dir.join("licenses.txt");
                     let _ = std::fs::write(&p, concat!(include_str!("../../../../THIRD_PARTY_NOTICES"), "\n\n", include_str!("../../../../LICENSE")).replace('\n', "\r\n"));

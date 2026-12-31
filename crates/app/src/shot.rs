@@ -58,6 +58,10 @@ pub fn take_one(gpu: &Gpu, scene: &Scene, i: usize) -> Result<Image> {
 
 /// 余白に敷く画像を読む。
 pub fn load(gpu: &Gpu, path: &Path) -> Result<Target> {
+    load_at(gpu, path, None)
+}
+/// 大きさを決めて読む。
+pub fn load_at(gpu: &Gpu, path: &Path, size: Option<(u32, u32)>) -> Result<Target> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let d = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
@@ -69,7 +73,7 @@ pub fn load(gpu: &Gpu, path: &Path) -> Result<Target> {
         }
         // 画面より細かくしても見えないので、長い辺を 2560 までに縮める
         let k = (2560.0 / w.max(h) as f64).min(1.0);
-        let (w, h) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
+        let (w, h) = size.unwrap_or((((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1)));
         let s = f.CreateBitmapScaler()?;
         s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
         let c = f.CreateFormatConverter()?;

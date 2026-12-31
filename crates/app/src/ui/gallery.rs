@@ -112,6 +112,21 @@ fn fake(p: &Painter, r: Rect, hue: Color) {
     }
 }
 
+/// 見本の映像の代わりに使う絵。主画面、副画面の順。
+pub static PICTURES: std::sync::OnceLock<[Option<std::path::PathBuf>; 2]> = std::sync::OnceLock::new();
+
+/// 差し替える絵を、`w`×`h` の大きさで読む。
+fn picture(gpu: &Gpu, i: usize, w: f32, h: f32) -> Option<Arc<crate::gfx::Target>> {
+    let p = PICTURES.get()?[i].as_ref()?;
+    match shot::load_at(gpu, p, Some((w.round().max(1.0) as u32, h.round().max(1.0) as u32))) {
+        Ok(t) => Some(Arc::new(t)),
+        Err(e) => {
+            crate::util::log(format!("picture: {:08x}", e.code().0));
+            None
+        }
+    }
+}
+
 pub struct Shot<'a> {
     pub name: String,
     pub size: (f32, f32),
@@ -139,15 +154,20 @@ pub fn overlay(gpu: &Arc<Gpu>, dir: &Path, s: Shot) {
             f.rect = r;
         }
     }
+    let pics: [Option<Arc<crate::gfx::Target>>; 2] = std::array::from_fn(|i| m.feeds[i].as_ref()?.rect.and_then(|r| picture(gpu, i, r.w, r.h)));
     let mut now = 1000.0;
     let mut frame = |ui: &mut Ui, now: f64| {
         o.begin(ui, &m, now);
         ui.begin(now);
         let r = ui.paint(rgb(0x000000), 0, |ui| {
             let k = ui.p.scale;
-            for (f, c) in m.feeds.iter().zip([rgb(0x5E86C4), rgb(0xD08A5C)]) {
+            for (i, (f, c)) in m.feeds.iter().zip([rgb(0x5E86C4), rgb(0xD08A5C)]).enumerate() {
                 if let Some(r) = f.as_ref().and_then(|f| f.rect).filter(|_| m.phase == Phase::Live) {
-                    fake(&ui.p, Rect::new(r.x / k, r.y / k, r.w / k, r.h / k), c);
+                    let q = Rect::new(r.x / k, r.y / k, r.w / k, r.h / k);
+                    match &pics[i] {
+                        Some(t) => ui.p.picture(t, q, if i == 1 && m.arrange == ArrangeKey::Wipe { crate::stage::wipe_radius(&r) / k } else { 0.0 }),
+                        None => fake(&ui.p, q, c),
+                    }
                 }
             }
             // 実際には 2 つの窓に分かれる。ここでは重ねて 1 枚にする
@@ -236,9 +256,9 @@ fn deck(gpu: &Arc<Gpu>, dir: &Path, name: &str, tab: Tab, ja: bool, t: Palette, 
     m.phase = Phase::Live;
     m.deck_open = true;
     m.feeds = [Some(feed("iPad", (2732, 2048), "H.265")), Some(Feed { id: 2, muted: true, level: [0.0; 2], ..feed("iPhone", (1180, 2556), "H.264") })];
-    for (f, c) in m.feeds.iter_mut().flatten().zip([rgb(0x5E86C4), rgb(0xD08A5C)]) {
+    for (i, (f, c)) in m.feeds.iter_mut().flatten().zip([rgb(0x5E86C4), rgb(0xD08A5C)]).enumerate() {
         let (w, h) = (f.size.0 / 8, f.size.1 / 8);
-        f.pic = Some(photo(gpu, w, h, c));
+        f.pic = Some(picture(gpu, i, w as f32 * 3.0, h as f32 * 3.0).unwrap_or_else(|| photo(gpu, w, h, c)));
         f.thumb = f.pic.clone();
         s.device_mut(&f.dev).name = f.name.clone();
     }
@@ -274,6 +294,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     match only {
         "deck" => return decks(gpu, dir),
         "prefs" => return pages(gpu, dir),
+        "readme" => return readme(gpu, dir),
         "walk-deck" | "walk-set" | "walk-live" => return walk(gpu, dir, only),
         _ => {}
     }
@@ -315,7 +336,7 @@ pub fn run(gpu: &Arc<Gpu>, dir: &Path, only: &str) {
     };
     go("live-idle", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), none());
     go("live-bar", (1120.0, 518.0), 1.0, LIGHT, with(true, &one), hover(500.0, 200.0));
-    let mute = |m: &mut Model| m.toasts = vec![Toast { id: 1, text: format!("iPad{}", m.w.t(" から音が届いていません。音が出るはずなら、つなぎ直してください", " is sending no sound. If you expect some, reconnect it")), tone: Tone::Info, action: Some((m.w.t("つなぎ直す", "Reconnect").into(), Cmd::Again(1))), until: 1e18 }];
+    let mute = |m: &mut Model| m.toasts = vec![Toast { id: 1, text: m.w.t("iPad から音が届いていません。つなぎ直すと、音が出ることが多いです", "No sound is coming from iPad. Reconnecting usually fixes it.").into(), tone: Tone::Info, action: Some((m.w.t("つなぎ直す", "Reconnect").into(), Cmd::Again(1))), until: 1e18 }];
     go("live-void", (1120.0, 518.0), 1.0, LIGHT, with(true, &|m| { one(m); mute(m); }), hover(500.0, 200.0));
     go("live-void-small", (420.0, 620.0), 1.0, LIGHT, with(true, &|m| { one(m); mute(m); }), hover(200.0, 200.0));
     go("live-void-small-en", (420.0, 620.0), 1.0, DARK, with(false, &|m| { one(m); mute(m); }), hover(200.0, 200.0));
@@ -400,6 +421,33 @@ fn decks(gpu: &Arc<Gpu>, dir: &Path) {
     deck(gpu, dir, "deck-popup", Tab::Video, true, LIGHT, (WIDTH, 700.0), 1.0, full, &[&|i| { at(292.0, 26.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &at(250.0, 90.0)]);
     deck(gpu, dir, "deck-find", Tab::Video, true, LIGHT, (WIDTH, 700.0), 1.0, full, &[&|i| { at(250.0, 68.0)(i); i.pressed = true; i.down = true; }, &|i| { i.released = true; i.down = false; }, &|i| i.text = "音".into()]);
     deck(gpu, dir, "deck-keys", Tab::Sound, true, LIGHT, (WIDTH, 660.0), 1.0, full, &[&|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }; 13], &|i| i.keys = vec![Press { code: VK_TAB, mods: 0 }]]);
+}
+
+/// 紹介に使う絵。2 倍の解像度で、日本語と英語を書き出す。
+fn readme(gpu: &Arc<Gpu>, dir: &Path) {
+    for ja in [true, false] {
+        let n = |s: &str| format!("{s}-{}", if ja { "ja" } else { "en" });
+        let hover = |x: f32, y: f32| -> Vec<(f64, Box<dyn Fn(&mut Input)>)> { vec![(600.0, Box::new(at(x, y)))] };
+        let go = |name: &str, size, theme, f: &dyn Fn(&mut Model), steps| {
+            let mut m = model(ja);
+            f(&mut m);
+            overlay(gpu, dir, Shot { name: n(name), size, scale: 2.0, theme, model: m, steps });
+        };
+        let two = |m: &mut Model| {
+            m.phase = Phase::Live;
+            m.feeds = [Some(feed("iPad", (2732, 2048), "H.265")), Some(Feed { id: 2, muted: true, ..feed("iPhone", (1180, 2556), "H.264") })];
+        };
+        let std = (1120.0, 630.0);
+        go("wait-light", std, LIGHT, &|_| {}, vec![]);
+        go("wait-dark", std, DARK, &|_| {}, vec![]);
+        go("wipe", std, LIGHT, &two, vec![]);
+        go("wipe-bar", std, LIGHT, &two, hover(500.0, 200.0));
+        go("side", std, LIGHT, &|m| { two(m); m.arrange = ArrangeKey::Side; }, vec![]);
+        for (t, h) in [(Tab::Video, 1000.0), (Tab::Layout, 1045.0), (Tab::Profiles, 470.0)] {
+            deck(gpu, dir, &n(&format!("panel-{}", t.key())), t, ja, LIGHT, (WIDTH, h), 2.0, |m, s| looks(m, s), &[]);
+        }
+        prefs(gpu, dir, &n("settings-picture"), Page::Picture, ja, LIGHT, (920.0, 680.0), 2.0, |_| {}, &[]);
+    }
 }
 
 fn pages(gpu: &Arc<Gpu>, dir: &Path) {

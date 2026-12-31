@@ -36,6 +36,7 @@ pub enum Ask {
     OpenFolder,
     PickImage,
     License,
+    Source,
     Log,
     Close,
     /// アプリを閉じて開き直す。
@@ -600,7 +601,7 @@ impl Prefs {
                 s.sub_muted = !s.sub_muted;
             }
         }
-        if let Some((q, _)) = r.row(ui, w.t("音が届かないときに知らせる", "Tell me when no sound arrives"), w.t("つないで5秒たっても届かなければ、1回だけ知らせます", "Once per device, if nothing is heard 5 seconds after it connects"), 60.0, None) {
+        if let Some((q, _)) = r.row(ui, w.t("音が届かないときに知らせる", "Tell me when no sound arrives"), w.t("つなぎ直すと、音が出ることが多いです。5秒届かなければ、接続ごとに1回知らせます", "Reconnecting usually fixes it. Shown once per connection after 5 silent seconds"), 60.0, None) {
             if ui.toggle("sound-notice", q, s.sound_notice) {
                 s.sound_notice = !s.sound_notice;
             }
@@ -1027,6 +1028,11 @@ impl Prefs {
         if let Some((q, _)) = r.row(ui, &v, w.t("GPL-3.0-or-later。通信は LAN の中だけで、外部には何も送りません", "GPL-3.0-or-later. Works only inside your LAN and sends nothing outside"), 120.0, None) {
             if ui.button("license", q, w.t("ライセンス", "Licenses"), Look::Plain) {
                 self.asks.push(Ask::License);
+            }
+        }
+        if let Some((q, _)) = r.row(ui, w.t("ソースコード", "Source code"), receiver_core::brand::SOURCE.trim_start_matches("https://"), 120.0, None) {
+            if ui.button("source", q, w.t("開く", "Open"), Look::Plain) {
+                self.asks.push(Ask::Source);
             }
         }
     }

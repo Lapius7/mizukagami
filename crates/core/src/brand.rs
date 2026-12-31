@@ -6,3 +6,5 @@ pub const NAME_JA: &str = env!("BRAND_NAME_JA");
 pub const ID: &str = env!("BRAND_ID");
 pub const PUBLISHER: &str = env!("BRAND_PUBLISHER");
 pub const VERSION: &str = env!("BRAND_VERSION");
+/// ソースコードの場所。
+pub const SOURCE: &str = env!("BRAND_SOURCE");
