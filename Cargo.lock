@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "probe"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "windows",
  "windows-core",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "receiver-app"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "receiver-core",
  "windows",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "receiver-core"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "test-sender"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "ed25519-dalek",
  "num-bigint",
