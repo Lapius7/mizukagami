@@ -96,7 +96,8 @@ fn main() {
             let mut seed = 1u32;
             let (mut made, mut fresh, mut turns) = (now_ns(), false, 0usize);
             // `--open 閉じるまで:開くまで:中身が来るまで`(秒): 端末がつないだ直後に行う、開く → 空 → 閉じる → 開く → 空 → 中身。
-            // 3 つ目を負にすると、空のまま続ける。1 つ目を 0 にすると、開き直さない
+            // 3 つ目を負にすると、空のまま続ける。1 つ目を 0 にすると、開き直さない。
+            // 4 つ目は、閉じて開き直す回数
             let begin = opt.map(|v| v.split(':').map(|x| x.parse::<f64>().unwrap()).collect::<Vec<_>>());
             let mut filled = 0u64;
             if let Some(b) = &begin {
@@ -111,7 +112,7 @@ fn main() {
                     }
                 };
                 let secs = |v: f64| (v * 1e9) as u64;
-                if b[0] > 0.0 {
+                for _ in 0..if b[0] > 0.0 { b.get(3).map_or(1, |n| *n as usize) } else { 0 } {
                     c.lock().unwrap().audio_mode().unwrap();
                     blank(a, now_ns() + secs(b[0]));
                     c.lock().unwrap().teardown(&[96]).unwrap();

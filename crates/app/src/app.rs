@@ -604,7 +604,9 @@ pub struct App {
     paired: f64,
     heard: Heard,
     /// 音が届かないと知らせた端末。
-    told: Vec<u64>,
+    told: Vec<u32>,
+    /// 音のためにつなぎ直している端末、切った接続、その案内。
+    retry: Option<(u64, u32, u64)>,
     stage: Arc<Stage>,
     /// 重ねた窓に描く物。
     ui: Ui,
@@ -1000,6 +1002,7 @@ pub fn run(o: Opts) {
             paired: -1e9,
             heard: Heard::default(),
             told: vec![],
+            retry: None,
             stage,
             ui: Ui::new(painter, LIGHT),
             page: Ui::new(page, LIGHT),
@@ -1929,9 +1932,12 @@ impl App {
         self.m.solo = None;
         self.frozen = (!self.sources.is_empty()).then_some(None);
         let t = format!("{}{}", s.device.name, self.m.w.t(" は戻りませんでした。端末の「画面ミラーリング」で選び直すと映ります", " did not come back. Choose this PC again in Screen Mirroring"));
-        self.toast(t, Tone::Info, None);
-        if let Some(t) = self.m.toasts.last_mut() {
-            t.until += 5000.0;
+        if self.retry.is_none_or(|r| r.0 != s.key) {
+            // つなぎ直しの案内を出しているなら、同じことを重ねて言わない
+            self.toast(t, Tone::Info, None);
+            if let Some(t) = self.m.toasts.last_mut() {
+                t.until += 5000.0;
+            }
         }
         if self.sources.is_empty() {
             self.manual = false;
@@ -1941,22 +1947,26 @@ impl App {
         self.awake();
     }
 
-    /// 音声の口は開いたのに中身のない印しか届かないとき、端末ごとに 1 回だけ知らせる。
-    /// もともと音のない画面とは区別できないので、言い切らない。音が届いたらすぐ消す。
+    /// 音声の口は開いたのに中身のない印しか届かないとき、接続ごとに 1 回だけ知らせる。
+    /// 音が届いたらすぐ消す。
     fn unheard(&mut self) {
         let n = self.m.toasts.len();
-        let still = |s: &Arc<Source>| !s.over() && s.void_since.load(Relaxed) != 0;
+        let still = |s: &Arc<Source>| !s.over() && s.void_for.load(Relaxed) != 0;
         let src = &self.sources;
         self.m.toasts.retain(|t| !matches!(t.action, Some((_, Cmd::Again(k))) if !src.iter().any(|s| s.key == k && still(s))));
+        if let Some((.., id)) = self.retry.filter(|r| src.iter().any(|s| s.key == r.0 && s.id != r.1 && !s.over() && s.latest.lock().unwrap().is_some())) {
+            self.m.toasts.retain(|t| t.id != id);
+            self.retry = None;
+        }
         self.dirty |= self.m.toasts.len() != n;
-        let late = |s: &Arc<Source>| still(s) && now_ns().saturating_sub(s.void_since.load(Relaxed)) >= 5_000_000_000;
-        let Some(i) = (0..self.sources.len()).find(|i| late(&self.sources[*i]) && !self.told.contains(&self.sources[*i].key) && !self.muted(*i)) else { return };
+        let late = |s: &Arc<Source>| still(s) && s.void_for.load(Relaxed) >= 5_000_000_000;
+        let Some(i) = (0..self.sources.len()).find(|i| late(&self.sources[*i]) && !self.told.contains(&self.sources[*i].id) && !self.muted(*i)) else { return };
         let (key, name) = (self.sources[i].key, self.sources[i].device.name.clone());
-        self.told.push(key);
+        self.told.push(self.sources[i].id);
         log(format!("source {} has sent only empty audio for 5 s, notice {}", self.sources[i].id, self.set.sound_notice));
         if self.set.sound_notice {
             let w = self.m.w;
-            let s = format!("{name}{}", w.t(" から音が届いていません。音が出るはずなら、つなぎ直してください", " is sending no sound. If you expect some, reconnect it"));
+            let s = if w.0 { format!("{name} から音が届いていません。つなぎ直すと、音が出ることが多いです") } else { format!("No sound is coming from {name}. Reconnecting usually fixes it.") };
             self.toast(s, Tone::Info, Some((w.t("つなぎ直す", "Reconnect").into(), Cmd::Again(key))));
             if let Some(t) = self.m.toasts.last_mut() {
                 t.until += 7000.0;
@@ -2453,12 +2463,14 @@ impl App {
                     log("reconnect asked from the sound notice");
                     self.run(Cmd::Disconnect(i));
                     self.m.toasts.retain(|t| !matches!(t.action, Some((_, Cmd::Again(_)))));
-                    let w = self.m.w;
-                    let s = w.t("端末の「画面ミラーリング」で、もう一度この PC を選んでください", "Choose this PC again in Screen Mirroring on the device");
-                    self.toast(s.into(), Tone::Info, None);
+                    let (id, name, pc) = (self.sources[i].id, &self.sources[i].device.name, &self.set.name);
+                    let s = if self.m.w.0 { format!("{name} の「画面ミラーリング」で、もう一度「{pc}」を選んでください") } else { format!("On {name}, open Screen Mirroring and choose “{pc}” again") };
+                    self.toast(s, Tone::Info, None);
+                    // つながるまで残す
                     if let Some(t) = self.m.toasts.last_mut() {
-                        t.until += 7000.0;
+                        t.until += 175_000.0;
                     }
+                    self.retry = Some((key, id, self.toast_id));
                 }
             }
             Cmd::CancelPin => {

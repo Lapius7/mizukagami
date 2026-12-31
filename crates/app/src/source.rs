@@ -140,8 +140,10 @@ pub struct Source {
     pub sound_open: AtomicBool,
     /// 最後に音(無音を除く)が届いた、または口が開いた時刻。
     pub sound_at: AtomicU64,
-    /// 口が開いてから、中身のない印だけが届いている間の、開いた時刻。中身が届いたら 0。
-    pub void_since: AtomicU64,
+    /// 中身のない印だけが届いていた時間の合計。口が開き直されても足し続け、中身が届いたら 0 に戻す。
+    pub void_for: AtomicU64,
+    /// 中身のない印が最後に届いた時刻。
+    void_at: AtomicU64,
     gop: Mutex<Gop>,
     pub keep_gop: AtomicBool,
     raw: Mutex<Option<Arc<Raw>>>,
@@ -178,7 +180,8 @@ impl Source {
             voice: Voice::new(output),
             sound_open: AtomicBool::new(false),
             sound_at: AtomicU64::new(0),
-            void_since: AtomicU64::new(0),
+            void_for: AtomicU64::new(0),
+            void_at: AtomicU64::new(0),
             gop: Mutex::default(),
             keep_gop: AtomicBool::new(false),
             raw: Mutex::default(),
@@ -422,19 +425,19 @@ impl Sink for Port {
         if self.0.sound_at.load(Relaxed) == 0 {
             self.0.sound_at.store(now_ns(), Relaxed);
         }
-        self.0.void_since.store(0, Relaxed);
         self.0.sound_open.store(true, Relaxed);
         self.0.voice.start();
     }
     fn audio_empty(&self, open: Duration) {
         self.0.heard_at.store(now_ns(), Relaxed);
-        if self.0.void_since.load(Relaxed) == 0 {
-            self.0.void_since.store(now_ns().saturating_sub(open.as_nanos() as u64).max(1), Relaxed);
-        }
+        // 口が開き直されても、空だった時間を足し続ける。開いていなかった間は数えない
+        let now = now_ns();
+        let gap = now.saturating_sub(self.0.void_at.swap(now, Relaxed));
+        self.0.void_for.fetch_add(gap.min(open.as_nanos() as u64).max(1), Relaxed);
     }
     fn audio_pcm(&self, pcm: &[f32], ts: Option<u64>) {
         let v = &self.0.voice;
-        if self.0.void_since.swap(0, Relaxed) != 0 {
+        if self.0.void_for.swap(0, Relaxed) != 0 {
             (self.0.notify)();
         }
         v.feed(pcm);
@@ -454,7 +457,6 @@ impl Sink for Port {
     }
     fn audio_stop(&self) {
         self.0.sound_open.store(false, Relaxed);
-        self.0.void_since.store(0, Relaxed);
         log(format!("sound: {}", self.0.voice.flow()));
         // 鳴り終わりを待つと、端末への返事がその分だけ遅れる
         self.0.voice.end();
