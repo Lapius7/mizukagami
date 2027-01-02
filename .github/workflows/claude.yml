@@ -1,0 +1,40 @@
+name: Claude
+
+# Runs only when someone with write access mentions one of these in a comment:
+#   @claude       Sonnet 5.6, medium effort
+#   @claude-deep  Opus 5.6, high effort
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  claude:
+    if: contains(github.event.comment.body, '@claude')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    env:
+      TRIGGER: ${{ contains(github.event.comment.body, '@claude-deep') && '@claude-deep' || '@claude' }}
+      MODEL: ${{ contains(github.event.comment.body, '@claude-deep') && 'claude-opus-5-6' || 'claude-sonnet-5-6' }}
+      EFFORT: ${{ contains(github.event.comment.body, '@claude-deep') && 'high' || 'medium' }}
+      LABEL: ${{ contains(github.event.comment.body, '@claude-deep') && 'Opus 5.6 (high)' || 'Sonnet 5.6 (medium)' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          trigger_phrase: ${{ env.TRIGGER }}
+          claude_args: |
+            --max-turns 50
+            --model ${{ env.MODEL }}
+            --effort ${{ env.EFFORT }}
+            --append-system-prompt "Never push directly to the repository's default branch (main or master). Make any change on a non-default branch (the pull request's branch, or a new claude/ branch) and leave merging to the user. End your final reply comment with this exact text on its own last line: Model: ${{ env.LABEL }}. Write that line only in the reply comment, never in commits, pull request titles or descriptions, or files."
